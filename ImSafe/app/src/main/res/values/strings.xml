@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ImSafe</string>
+    <string name="widget_photo_label">Photo</string>
+    <string name="widget_taxi_label">Taxi</string>
+    <string name="widget_walk_label">Walk me home</string>
+    <string name="widget_walk_short">Walk</string>
+    <string name="widget_walk_idle">Tap to start a walk</string>
+    <string name="widget_fake_label">Fake call</string>
+    <string name="widget_add_ten">+10</string>
+    <string name="widget_ready">Ready</string>
+    <string name="widget_photo_desc">One tap to send a photo and your location to your contacts.</string>
+    <string name="widget_walk_desc">Start Walk me home, and see your time left with a live countdown.</string>
+    <string name="widget_dashboard_desc">Whether ImSafe is ready, your walk countdown, and Photo, Taxi, Walk and Fake call buttons.</string>
+    <string name="widget_photo_name">ImSafe photo</string>
+    <string name="widget_walk_name">ImSafe walk</string>
+    <string name="widget_dashboard_name">ImSafe</string>
+    <string name="tile_label">ImSafe</string>
+</resources>
