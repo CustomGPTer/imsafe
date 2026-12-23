@@ -57,7 +57,7 @@ class TemplatesTest {
 
     @Test fun missingLocationSaysItWillFollow() {
         val out = Templates.render(MessageWording().photo, MessageValues(name = "Jon", time = at(1, 2)))
-        assertTrue(out.contains("Location not found yet, it will follow in another text."))
+        assertTrue(out.contains("Location not found yet. If it's found, it will follow in another text."))
     }
 
     @Test fun oldFixSaysSo() {
@@ -128,7 +128,7 @@ class PhoneNumbersTest {
 
 class RepliesTest {
     @Test fun yesForms() {
-        listOf("YES", "yes", "Yes!", " y ", "Yes please", "ok", "Okay x", "yeah of course", "Accept").forEach {
+        listOf("YES", "yes", "Yes!", " y ", "Yes please", "Yes, that's fine", "Yep x", "yeah of course", "Accept", "I accept").forEach {
             assertEquals(it, ReplyMeaning.YES, Replies.meaning(it))
         }
     }

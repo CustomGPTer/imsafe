@@ -64,8 +64,8 @@ import uk.jj.imsafe.data.Journey
 import uk.jj.imsafe.data.Phase
 import uk.jj.imsafe.data.Reason
 import uk.jj.imsafe.data.SmsKind
-import uk.jj.imsafe.data.SmsState
 import uk.jj.imsafe.data.Templates
+import uk.jj.imsafe.data.reachable
 import uk.jj.imsafe.ui.components.PinPrompt
 import uk.jj.imsafe.ui.components.PrimaryButton
 import uk.jj.imsafe.ui.components.SecondaryButton
@@ -105,6 +105,10 @@ fun EmergencyScreen(onClose: () -> Unit) {
     var done by rememberSaveable { mutableStateOf(Done.NONE) }
     var passed by rememberSaveable { mutableStateOf<WalkEngine.CheckOutcome?>(null) }
     var nextCheckIn by rememberSaveable { mutableLongStateOf(0L) }
+    // Who needed telling that an alert is off, and which texts did it, for the last screen.
+    var toldIds by rememberSaveable { mutableStateOf("") }
+    var cancelled by rememberSaveable { mutableStateOf<String?>(null) }
+    var cancelledWith by rememberSaveable { mutableStateOf(SmsKind.ALL_CLEAR) }
     val context = androidx.compose.ui.platform.LocalContext.current
 
     val bg = when {
@@ -114,56 +118,53 @@ fun EmergencyScreen(onClose: () -> Unit) {
     }
     Box(Modifier.fillMaxSize().background(bg)) {
         when {
-            done != Done.NONE -> Finished(done, onClose)
+            done != Done.NONE -> {
+                val outbox by ImSafeApp.graph.outbox.flow.collectAsStateWithLifecycle()
+                val words = cancelled?.let {
+                    AlertStatus.afterCancel(toldIds.split(',').filter { id -> id.isNotEmpty() }.toSet(), it, cancelledWith, outbox.messages)
+                }
+                Finished(done, words, onClose)
+            }
             passed == WalkEngine.CheckOutcome.CHECKED_IN -> CheckedIn(
                 nextCheckIn,
                 onDone = onClose,
                 onEndShift = { WalkEngine.endSafely(context, EndReason.ENDED_BY_USER); done = Done.SHIFT_ENDED },
             )
             passed == WalkEngine.CheckOutcome.CHOOSE && j != null && j.phase == Phase.WALKING -> CheckPassed(
+                j,
                 onEnd = { WalkEngine.endSafely(context, EndReason.ENDED_BY_USER); done = Done.WALK_ENDED },
-                onExtend = { m -> WalkEngine.extend(context, m, fromNow = true); onClose() },
+                onExtend = { m -> WalkEngine.extend(context, m); onClose() },
             )
             j == null || j.phase == Phase.WALKING || j.phase == Phase.ENDED || j.phase == Phase.DURESS ->
                 LaunchedEffect(Unit) { onClose() }
             j.phase == Phase.CHECKING -> Checking(j) { r ->
-                val expected = WalkEngine.outcomeFor(j)
-                when (r) {
-                    PinResult.OK -> {
-                        when (WalkEngine.passCheck(context)) {
-                            WalkEngine.CheckOutcome.CANCELLED -> done = Done.CHECK_CANCELLED
-                            WalkEngine.CheckOutcome.CHECKED_IN -> {
-                                nextCheckIn = ImSafeApp.graph.journeys.current?.dueAt ?: 0L
-                                passed = WalkEngine.CheckOutcome.CHECKED_IN
-                            }
-                            WalkEngine.CheckOutcome.CHOOSE -> passed = WalkEngine.CheckOutcome.CHOOSE
-                            null -> onClose()
-                        }
+                if (r == PinResult.WRONG) return@Checking
+                // Both PINs go through the same steps from here on. The danger PIN also sends the hidden alert.
+                val outcome = if (r == PinResult.OK) WalkEngine.passCheck(context) else WalkEngine.duress(context)
+                when (outcome) {
+                    WalkEngine.CheckOutcome.CANCELLED -> done = Done.CHECK_CANCELLED
+                    WalkEngine.CheckOutcome.CHECKED_IN -> {
+                        nextCheckIn = ImSafeApp.graph.journeys.current?.dueAt ?: 0L
+                        passed = WalkEngine.CheckOutcome.CHECKED_IN
                     }
-                    // Looks exactly like what the right PIN shows, but sends the hidden alert.
-                    PinResult.DURESS -> {
-                        WalkEngine.duress(context)
-                        when (expected) {
-                            WalkEngine.CheckOutcome.CANCELLED -> done = Done.CHECK_CANCELLED
-                            WalkEngine.CheckOutcome.CHECKED_IN -> {
-                                nextCheckIn = System.currentTimeMillis() + j.intervalMinutes.coerceAtLeast(5) * 60_000L
-                                passed = WalkEngine.CheckOutcome.CHECKED_IN
-                            }
-                            WalkEngine.CheckOutcome.CHOOSE -> done = Done.WALK_ENDED
-                        }
-                    }
-                    PinResult.WRONG -> Unit
+                    WalkEngine.CheckOutcome.CHOOSE -> passed = WalkEngine.CheckOutcome.CHOOSE
+                    null -> onClose()
                 }
             }
-            j.phase == Phase.ALERTING -> Alerting(j) { r ->
-                when (r) {
-                    PinResult.OK -> { WalkEngine.cancelAlert(context); done = Done.ALERT_CANCELLED }
-                    PinResult.DURESS -> { WalkEngine.duress(context); done = Done.ALERT_CANCELLED }
-                    PinResult.WRONG -> Unit
-                }
-            }
+            j.phase == Phase.ALERTING -> Alerting(
+                j,
+                onPin = { r ->
+                    if (r == PinResult.WRONG) return@Alerting
+                    toldIds = AlertStatus.reached(j, ImSafeApp.graph.outbox.all).joinToString(",")
+                    cancelled = WalkEngine.shareId(j)
+                    cancelledWith = if (r == PinResult.OK) SmsKind.ALL_CLEAR else SmsKind.DURESS
+                    if (r == PinResult.OK) WalkEngine.cancelAlert(context) else WalkEngine.duress(context)
+                    done = Done.ALERT_CANCELLED
+                },
+                onAgain = { WalkEngine.startAlert(context, Reason.MANUAL) },
+            )
         }
-        if (settings.testMode() && done == Done.NONE) {
+        if (j?.test == true && done == Done.NONE) {
             Text(
                 "TEST MODE · nothing is really sent",
                 style = MaterialTheme.typography.labelMedium, color = Color(0xFF1A1300),
@@ -194,6 +195,7 @@ private fun reasonLine(r: Reason?) = when (r) {
     Reason.PANIC -> "A panic trigger went off."
     Reason.CHECK_IN -> "It's time to check in."
     Reason.FALL -> "It looks like you may have fallen."
+    Reason.LOST_LOCATION -> "ImSafe can't find where you are, so it can't tell if you're moving."
     else -> "Your walk timer has run out."
 }
 
@@ -240,7 +242,7 @@ private fun Checking(j: Journey, onPin: (PinResult) -> Unit) {
 }
 
 @Composable
-private fun CheckPassed(onEnd: () -> Unit, onExtend: (Int) -> Unit) {
+private fun CheckPassed(j: Journey, onEnd: () -> Unit, onExtend: (Int) -> Unit) {
     Column(
         Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(24.dp),
         verticalArrangement = Arrangement.Center,
@@ -258,14 +260,20 @@ private fun CheckPassed(onEnd: () -> Unit, onExtend: (Int) -> Unit) {
             }
         }
         Spacer(Modifier.height(8.dp))
-        Text("Adding time keeps your walk going.", style = MaterialTheme.typography.bodySmall, color = Light.copy(alpha = 0.7f))
+        Text(
+            if (j.graceOnly) "Your time had run out, so +10 min makes it due by ${Templates.clock(WalkEngine.dueIfExtended(j, 10))}."
+            else "Still due by ${Templates.clock(j.dueAt)}. +10 min makes it ${Templates.clock(WalkEngine.dueIfExtended(j, 10))}.",
+            style = MaterialTheme.typography.bodySmall, color = Light.copy(alpha = 0.7f), textAlign = TextAlign.Center,
+        )
     }
 }
 
 @Composable
-private fun Alerting(j: Journey, onPin: (PinResult) -> Unit) {
+private fun Alerting(j: Journey, onPin: (PinResult) -> Unit, onAgain: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val outbox by ImSafeApp.graph.outbox.flow.collectAsStateWithLifecycle()
-    val msgs = outbox.messages.filter { it.shareId == "walk-" + j.id && (it.kind == SmsKind.ALERT || it.kind == SmsKind.UPDATE) }
+    val contacts by ImSafeApp.graph.contacts.flow.collectAsStateWithLifecycle()
+    val summary = remember(j, outbox, contacts) { AlertStatus.now(context, j) }
     val nextIn = secondsLeft(j.nextRoundAt)
     var showPin by rememberSaveable { mutableStateOf(false) }
     Column(
@@ -277,31 +285,28 @@ private fun Alerting(j: Journey, onPin: (PinResult) -> Unit) {
             Text("!", style = MaterialTheme.typography.displayMedium, color = Color.White)
         }
         Spacer(Modifier.height(16.dp))
-        Text("Your contacts have been alerted", style = MaterialTheme.typography.headlineMedium, color = Light, textAlign = TextAlign.Center)
+        Text(summary.headline, style = MaterialTheme.typography.headlineMedium, color = Light, textAlign = TextAlign.Center)
         Spacer(Modifier.height(6.dp))
-        val calls = ImSafeApp.graph.settings.value.callDuringAlert
+        val again = j.alertExpiredAt == null && j.alertRound > 0 && j.nextRoundAt != null && summary.rows.isNotEmpty()
         Text(
-            (if (calls) "ImSafe is ringing them in turn. " else "") +
-                "They'll get your location again in ${nextIn / 60} min ${nextIn % 60} s, until you cancel.",
+            listOf(
+                summary.detail,
+                if (again) "The next update goes in ${nextIn / 60} min ${nextIn % 60} s, until you cancel." else "",
+            ).filter { it.isNotEmpty() }.joinToString(" "),
             style = MaterialTheme.typography.bodyLarge, color = Light.copy(alpha = 0.85f), textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(18.dp))
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Color(0x22FFFFFF)).padding(vertical = 6.dp)) {
-            val latest = msgs.groupBy { it.contactId }.mapNotNull { (_, list) -> list.maxByOrNull { it.createdAt } }
-            if (latest.isEmpty()) Text("Sending…", color = Light, modifier = Modifier.padding(14.dp))
-            latest.forEach { m ->
+            if (summary.rows.isEmpty()) Text(
+                if (contacts.contacts.reachable().isEmpty()) "No contacts" else "Getting ready to text…",
+                color = Light, modifier = Modifier.padding(14.dp),
+            )
+            summary.rows.forEach { m ->
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
-                    Text(m.contactName, color = Light, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                    Text(m.name, color = Light, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                     Text(
-                        when (m.state) {
-                            SmsState.DELIVERED -> "Delivered"
-                            SmsState.SENT -> "Sent"
-                            SmsState.SENDING, SmsState.QUEUED -> "Sending"
-                            SmsState.FAILED -> "Retrying"
-                            SmsState.NO_PERMISSION -> "Texts not allowed"
-                            SmsState.TEST -> "Test - not sent"
-                        },
-                        color = if (m.state == SmsState.SENT || m.state == SmsState.DELIVERED) Safety.colors.ok else Safety.colors.warn,
+                        m.status,
+                        color = if (m.good) Safety.colors.ok else Safety.colors.warn,
                         style = MaterialTheme.typography.labelMedium,
                     )
                 }
@@ -310,6 +315,10 @@ private fun Alerting(j: Journey, onPin: (PinResult) -> Unit) {
         Spacer(Modifier.height(8.dp))
         Text("Alert started at ${Templates.clock(j.alertStartedAt ?: j.startedAt)}", style = MaterialTheme.typography.bodySmall, color = Light.copy(alpha = 0.7f))
         Spacer(Modifier.height(22.dp))
+        if (j.alertExpiredAt != null && !showPin) {
+            uk.jj.imsafe.ui.components.HoldButton("Hold to send a new alert", "Keep holding…", Safety.colors.alert, onDone = onAgain, textColor = Light)
+            Spacer(Modifier.height(12.dp))
+        }
         if (!showPin) {
             PrimaryButton("I'm OK - cancel the alert", onClick = { showPin = true }, color = Light, contentColor = Color(0xFF2A0A0C))
             Spacer(Modifier.height(10.dp))
@@ -318,7 +327,7 @@ private fun Alerting(j: Journey, onPin: (PinResult) -> Unit) {
                 style = MaterialTheme.typography.titleSmall, color = Light,
             )
         } else {
-            PinPrompt("Enter your PIN", "Your contacts will be told you're OK.", onResult = onPin, textColor = Light)
+            PinPrompt("Enter your PIN", "Anyone who was alerted will be told you're OK.", onResult = onPin, textColor = Light)
         }
         Spacer(Modifier.height(24.dp))
     }
@@ -348,8 +357,9 @@ private fun CheckedIn(next: Long, onDone: () -> Unit, onEndShift: () -> Unit) {
 }
 
 @Composable
-private fun Finished(done: Done, onClose: () -> Unit) {
-    LaunchedEffect(done) { delay(4_000); onClose() }
+private fun Finished(done: Done, cancelWords: String?, onClose: () -> Unit) {
+    // Longer when there's something to read about who has been told.
+    LaunchedEffect(done) { delay(if (cancelWords != null) 8_000 else 4_000); onClose() }
     Column(
         Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(24.dp),
         verticalArrangement = Arrangement.Center,
@@ -371,7 +381,7 @@ private fun Finished(done: Done, onClose: () -> Unit) {
         Spacer(Modifier.height(6.dp))
         Text(
             when (done) {
-                Done.ALERT_CANCELLED -> "Your contacts have been told you're OK."
+                Done.ALERT_CANCELLED -> cancelWords.orEmpty()
                 Done.CHECK_CANCELLED -> "Nothing was sent."
                 else -> "Glad you're safe."
             },

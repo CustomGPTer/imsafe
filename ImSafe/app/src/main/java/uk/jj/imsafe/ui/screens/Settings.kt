@@ -88,7 +88,9 @@ import uk.jj.imsafe.BuildConfig
 import uk.jj.imsafe.ImSafeApp
 import uk.jj.imsafe.data.MessageValues
 import uk.jj.imsafe.data.MessageWording
+import uk.jj.imsafe.data.SmsKind
 import uk.jj.imsafe.data.ThemeChoice
+import uk.jj.imsafe.data.Wording
 import uk.jj.imsafe.data.Templates
 import uk.jj.imsafe.location.Locator
 import uk.jj.imsafe.system.Need
@@ -124,7 +126,8 @@ fun SettingsScreen(onBack: () -> Unit, onNavigate: (String) -> Unit) {
     val settings by ImSafeApp.graph.settings.flow.collectAsStateWithLifecycle()
     val contacts by ImSafeApp.graph.contacts.flow.collectAsStateWithLifecycle()
     val tick = rememberResumeTick()
-    val missing = remember(tick) { Need.entries.count { it.required && !it.granted(context) } }
+    val missing = remember(tick) { uk.jj.imsafe.system.Permissions.missingRequired(context).size }
+    val approximate = remember(tick) { Locator.access(context) == uk.jj.imsafe.location.LocationAccess.APPROXIMATE }
     val repo = ImSafeApp.graph.settings
 
     SettingsPage("Settings", onBack) {
@@ -148,7 +151,8 @@ fun SettingsScreen(onBack: () -> Unit, onNavigate: (String) -> Unit) {
             SettingRow("Saved places", "Home and other places you walk to.", icon = Icons.Rounded.Home, value = "${settings.places.size}", onClick = { onNavigate("settings/places") })
             Divider()
             SettingRow(
-                "Danger PIN", if (ImSafeApp.graph.duressPin.isSet) "On. Looks like a cancel, but sends a hidden alert." else "Off. A second PIN for when someone makes you cancel.",
+                "Danger PIN", if (settings.dangerPinClash) "Switched off, because it was the same as your PIN. Set a new one."
+                else if (ImSafeApp.graph.duressPin.isSet) "On. Looks like a cancel, but sends a hidden alert." else "Off. A second PIN for when someone makes you cancel.",
                 icon = Icons.Rounded.Lock, onClick = { onNavigate("settings/danger") },
             )
         }
@@ -188,7 +192,11 @@ fun SettingsScreen(onBack: () -> Unit, onNavigate: (String) -> Unit) {
         SectionTitle("Phone")
         GroupCard {
             SettingRow(
-                "Permissions", if (missing == 0) "Everything ImSafe needs is allowed." else "$missing still need allowing.",
+                "Permissions", when {
+                    missing > 0 -> "$missing still need allowing."
+                    approximate -> "Allowed, but your location is only approximate."
+                    else -> "Everything ImSafe needs is allowed."
+                },
                 icon = Icons.Rounded.Security, onClick = { onNavigate("permissions") },
             )
             Divider()
@@ -250,8 +258,6 @@ fun NameScreen(onBack: () -> Unit) {
 fun ChangePinScreen(onBack: () -> Unit) {
     val pin = ImSafeApp.graph.pin
     var verified by rememberSaveable { mutableStateOf(!pin.isSet) }
-    var entry by rememberSaveable { mutableStateOf("") }
-    var errors by remember { mutableIntStateOf(0) }
     var done by rememberSaveable { mutableStateOf(false) }
     SettingsPage("PIN", onBack) {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -264,31 +270,10 @@ fun ChangePinScreen(onBack: () -> Unit) {
                     Spacer(Modifier.height(24.dp))
                     PrimaryButton("Done", onClick = onBack)
                 }
-                !verified -> {
-                    Spacer(Modifier.height(10.dp))
-                    Text("Enter your current PIN", style = MaterialTheme.typography.headlineSmall)
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        if (errors > 0) "That's not right. Try again." else "So nobody else can change it.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (errors > 0) Safety.colors.alert else Safety.colors.muted,
-                    )
-                    Spacer(Modifier.height(24.dp))
-                    PinDots(entry.length, errorKey = errors)
-                    Spacer(Modifier.height(28.dp))
-                    PinPad(
-                        onDigit = { d -> if (entry.length < 8) entry += d },
-                        onBackspace = { entry = entry.dropLast(1) },
-                    )
-                    Spacer(Modifier.height(18.dp))
-                    if (entry.length >= 4) PrimaryButton("Check", onClick = {
-                        if (pin.check(entry)) verified = true else errors++
-                        entry = ""
-                    })
-                }
+                !verified -> CurrentPinEntry("So nobody else can change it.", onOk = { verified = true })
                 else -> {
                     Spacer(Modifier.height(10.dp))
-                    NewPinEntry(onSet = { pin.set(it); done = true })
+                    NewPinEntry(save = { if (ImSafeApp.graph.setPin(it)) null else PIN_TAKEN }, onSaved = { done = true })
                 }
             }
         }
@@ -372,6 +357,43 @@ fun PermissionsScreen(onBack: () -> Unit) {
     }
 }
 
+/** Shows how loud the check will be, warns if it can't be heard, and lets the user hear it. */
+@Composable
+private fun AlarmVolumeRow() {
+    val context = LocalContext.current
+    val tick = rememberResumeTick()
+    var playing by remember { mutableStateOf(false) }
+    val volume = remember(tick, playing) { uk.jj.imsafe.system.AlarmVolume.percent(context) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp)) {
+        Text("Alarm volume is $volume%", style = MaterialTheme.typography.titleSmall, color = if (volume < 40) Safety.colors.warn else MaterialTheme.colorScheme.onSurface)
+        Text(
+            when {
+                volume == 0 -> "You won't hear \"Are you OK?\", only feel it. Turn your phone's alarm volume up."
+                volume < 40 -> "That's quiet. You may not hear \"Are you OK?\" in a bag or pocket."
+                else -> "Set by your phone's alarm volume, not its ringer."
+            },
+            style = MaterialTheme.typography.bodySmall, color = Safety.colors.muted,
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            uk.jj.imsafe.ui.components.SmallButton(if (playing) "Playing…" else "Hear it") {
+                if (!playing) {
+                    playing = true
+                    scope.launch {
+                        try {
+                            uk.jj.imsafe.system.AlarmVolume.preview(context)
+                        } finally {
+                            playing = false
+                        }
+                    }
+                }
+            }
+            uk.jj.imsafe.ui.components.SmallButton("Change volume", outlined = true) { uk.jj.imsafe.system.AlarmVolume.open(context) }
+        }
+    }
+}
+
 @Composable
 fun WalkSettingsScreen(onBack: () -> Unit) {
     val settings by ImSafeApp.graph.settings.flow.collectAsStateWithLifecycle()
@@ -382,10 +404,14 @@ fun WalkSettingsScreen(onBack: () -> Unit) {
             ChoiceRow("How long you have to answer", listOf(30 to "30 s", 60 to "1 min", 120 to "2 min"), settings.checkSeconds) { v -> repo.update { it.copy(checkSeconds = v) } }
             Divider()
             SettingRow(
-                "Alarm sound", "Plays at full alarm volume, with vibration. Turn off for vibration only.",
+                "Alarm sound", "Plays at your phone's alarm volume, with vibration. Turn off for vibration only.",
                 checked = settings.checkAlarm == uk.jj.imsafe.data.CheckAlarm.SOUND_AND_VIBRATE,
                 onCheckedChange = { on -> repo.update { it.copy(checkAlarm = if (on) uk.jj.imsafe.data.CheckAlarm.SOUND_AND_VIBRATE else uk.jj.imsafe.data.CheckAlarm.VIBRATE_ONLY) } },
             )
+            if (settings.checkAlarm == uk.jj.imsafe.data.CheckAlarm.SOUND_AND_VIBRATE) {
+                Divider()
+                AlarmVolumeRow()
+            }
             Divider()
             SettingRow(
                 "Fingerprint to answer", "Use your fingerprint instead of your PIN. Off by default, because a fingerprint can be forced.",
@@ -413,14 +439,14 @@ fun WalkSettingsScreen(onBack: () -> Unit) {
             ChoiceRow("Extra time added for stops", listOf(0 to "None", 5 to "5 min", 10 to "10 min", 15 to "15 min"), settings.extraMinutes) { v -> repo.update { it.copy(extraMinutes = v) } }
             Divider()
             SettingRow(
-                "Battery low text", "When your battery reaches 10% on a walk, your contacts get your location once.",
+                "Battery low text", "When your battery reaches 10% on a walk, your contacts get your last location once.",
                 checked = settings.batterySend, onCheckedChange = { v -> repo.update { it.copy(batterySend = v) } },
             )
         }
         SectionTitle("Extra checks")
         GroupCard {
             SettingRow(
-                "Stopped moving", "Ask if you're OK when you haven't moved for a while during a walk.",
+                "Stopped moving", "Ask if you're OK when you haven't moved for a while during a walk, or your phone loses its location for that long.",
                 checked = settings.stoppedCheck, onCheckedChange = { v -> repo.update { it.copy(stoppedCheck = v) } },
             )
             if (settings.stoppedCheck) {
@@ -462,38 +488,96 @@ internal fun <T> ChoiceRow(title: String, options: List<Pair<T, String>>, select
 fun DangerPinScreen(onBack: () -> Unit) {
     val graph = ImSafeApp.graph
     var isSet by remember { mutableStateOf(graph.duressPin.isSet) }
-    var setting by rememberSaveable { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    // What the user asked for, held until they've shown it's really them.
+    var asked by remember { mutableStateOf<DangerChange?>(null) }
+    var verified by remember { mutableStateOf(false) }
+    val settings by graph.settings.flow.collectAsStateWithLifecycle()
     SettingsPage("Danger PIN", onBack) {
-        if (setting) {
-            if (error != null) {
-                Notice(Icons.Rounded.Lock, "Choose a different PIN", error!!, tint = Safety.colors.alert, background = Safety.colors.alertSoft)
-                Spacer(Modifier.height(14.dp))
+        val change = asked
+        if (change != null && !verified) {
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                CurrentPinEntry("So nobody else can change your danger PIN.", onOk = { verified = true })
+                Spacer(Modifier.height(12.dp))
+                SecondaryButton("Cancel", onClick = { asked = null })
             }
-            NewPinEntry(onSet = { p ->
-                scope.launch {
-                    val sameAsReal = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { graph.pin.check(p) }
-                    if (sameAsReal) error = "Your danger PIN must be different from your normal PIN."
-                    else {
-                        graph.duressPin.set(p); isSet = true; setting = false; error = null
-                    }
-                }
-            })
             return@SettingsPage
+        }
+        if (change == DangerChange.SET) {
+            NewPinEntry(
+                save = { if (graph.setDangerPin(it)) null else "Your danger PIN must be different from your normal PIN." },
+                onSaved = { isSet = true; asked = null; verified = false },
+            )
+            return@SettingsPage
+        }
+        if (change == DangerChange.OFF) AlertDialog(
+            onDismissRequest = { asked = null; verified = false },
+            title = { Text("Turn off your danger PIN?") },
+            text = { Text("If someone makes you cancel, ImSafe won't be able to send a hidden alert.") },
+            confirmButton = {
+                TextButton(onClick = { graph.duressPin.clear(); isSet = false; asked = null; verified = false }) { Text("Turn off", color = Safety.colors.alert) }
+            },
+            dismissButton = { TextButton(onClick = { asked = null; verified = false }) { Text("Keep it") } },
+            containerColor = Safety.colors.card,
+        )
+        if (settings.dangerPinClash) {
+            Notice(
+                Icons.Rounded.Lock, "Your danger PIN was switched off", "It was the same as your normal PIN, so it couldn't have sent a hidden alert. Set a different one.",
+                tint = Safety.colors.warn, background = Safety.colors.warnSoft,
+            )
+            Spacer(Modifier.height(14.dp))
         }
         HelpCardInline(HelpTopics.danger)
         Spacer(Modifier.height(18.dp))
         if (isSet) {
             Notice(Icons.Rounded.Lock, "Danger PIN is on", "Enter it instead of your PIN if you're ever made to cancel.", tint = Safety.colors.ok, background = Safety.colors.okSoft)
             Spacer(Modifier.height(14.dp))
-            SecondaryButton("Change danger PIN", onClick = { setting = true })
+            SecondaryButton("Change danger PIN", onClick = { asked = DangerChange.SET; verified = !graph.pin.isSet })
             Spacer(Modifier.height(8.dp))
-            SecondaryButton("Turn off danger PIN", onClick = { graph.duressPin.clear(); isSet = false })
+            SecondaryButton("Turn off danger PIN", onClick = { asked = DangerChange.OFF; verified = !graph.pin.isSet })
         } else {
-            PrimaryButton("Set a danger PIN", onClick = { setting = true })
+            PrimaryButton("Set a danger PIN", onClick = { asked = DangerChange.SET; verified = !graph.pin.isSet })
         }
     }
+}
+
+private enum class DangerChange { SET, OFF }
+
+/** Said when a new PIN is already in use, without saying what for. */
+internal const val PIN_TAKEN = "You can't use that PIN. Choose a different one."
+
+/** Asks for the current PIN before something important is changed. */
+@Composable
+private fun CurrentPinEntry(why: String, onOk: () -> Unit) {
+    val pin = ImSafeApp.graph.pin
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var entry by remember { mutableStateOf("") }
+    var errors by remember { mutableIntStateOf(0) }
+    var checking by remember { mutableStateOf(false) }
+    Spacer(Modifier.height(10.dp))
+    Text("Enter your current PIN", style = MaterialTheme.typography.headlineSmall)
+    Spacer(Modifier.height(6.dp))
+    Text(
+        if (errors > 0) "That's not right. Try again." else why,
+        style = MaterialTheme.typography.bodyMedium,
+        color = if (errors > 0) Safety.colors.alert else Safety.colors.muted,
+    )
+    Spacer(Modifier.height(24.dp))
+    PinDots(entry.length, errorKey = errors)
+    Spacer(Modifier.height(28.dp))
+    PinPad(
+        onDigit = { d -> if (entry.length < 8 && !checking) entry += d },
+        onBackspace = { if (!checking) entry = entry.dropLast(1) },
+    )
+    Spacer(Modifier.height(18.dp))
+    if (entry.length >= 4) PrimaryButton("Check", busy = checking, onClick = {
+        checking = true
+        scope.launch {
+            val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { pin.check(entry) }
+            checking = false
+            entry = ""
+            if (ok) onOk() else errors++
+        }
+    })
 }
 
 @Composable
@@ -545,6 +629,20 @@ private fun MessageWording.set(k: WordingKind, v: String) = when (k) {
 
 private fun defaultFor(k: WordingKind) = MessageWording().get(k)
 
+private val WordingKind.sms: SmsKind get() = when (this) {
+    WordingKind.PHOTO -> SmsKind.PHOTO
+    WordingKind.TAXI -> SmsKind.TAXI
+    WordingKind.LINK -> SmsKind.PHOTO_LINK
+    WordingKind.INVITE -> SmsKind.INVITE
+    WordingKind.SET_OFF -> SmsKind.SET_OFF
+    WordingKind.HOME_SAFE -> SmsKind.HOME_SAFE
+    WordingKind.ALERT -> SmsKind.ALERT
+    WordingKind.UPDATE -> SmsKind.UPDATE
+    WordingKind.ALL_CLEAR -> SmsKind.ALL_CLEAR
+    WordingKind.DURESS -> SmsKind.DURESS
+    WordingKind.BATTERY -> SmsKind.BATTERY
+}
+
 @Composable
 fun WordingListScreen(onBack: () -> Unit, onOpen: (String) -> Unit) {
     val settings by ImSafeApp.graph.settings.flow.collectAsStateWithLifecycle()
@@ -569,15 +667,21 @@ fun WordingEditScreen(kindName: String, onBack: () -> Unit) {
     val kind = WordingKind.entries.firstOrNull { it.name == kindName } ?: WordingKind.PHOTO
     val repo = ImSafeApp.graph.settings
     var field by remember { mutableStateOf(TextFieldValue(repo.value.wording.get(kind))) }
+    val sms = kind.sms
+    // Only what this message can really fill in, so the preview never promises something that won't be there.
     val sample = MessageValues(
         name = repo.value.userName.ifBlank { "Jon" }, contactFirstName = "Sam",
         time = System.currentTimeMillis(), latitude = 53.47123, longitude = -2.29345, accuracyMetres = 8f,
         battery = 64, plate = if (kind == WordingKind.TAXI) "AB12 CDE" else null,
-        photoWillFollow = repo.value.driveConnected, link = "https://drive.google.com/file/d/…/view",
+        photoWillFollow = repo.value.driveConnected && (kind == WordingKind.PHOTO || kind == WordingKind.TAXI),
+        link = if (kind == WordingKind.LINK) "https://drive.google.com/file/d/…/view" else null,
         due = System.currentTimeMillis() + 20 * 60_000L, destination = repo.value.places.firstOrNull()?.name ?: "Home",
         reason = Templates.reasonText(uk.jj.imsafe.data.Reason.TIME_UP),
     )
     val unknown = Templates.unknownTokens(field.text)
+    val unused = Wording.unused(sms, field.text)
+    val problem = Wording.problem(sms, field.text)
+    val tokens = Templates.tokens.filter { it.key in Wording.fields(sms) }
     SettingsPage(kind.title, onBack) {
         Text(kind.explain, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(14.dp))
@@ -586,14 +690,16 @@ fun WordingEditScreen(kindName: String, onBack: () -> Unit) {
             modifier = Modifier.fillMaxWidth(), minLines = 4, shape = RoundedCornerShape(16.dp),
             colors = OutlinedTextFieldDefaults.colors(unfocusedContainerColor = Safety.colors.card, focusedContainerColor = Safety.colors.card),
             supportingText = {
-                if (unknown.isNotEmpty()) Text("Not recognised: " + unknown.joinToString { "{$it}" } + ". It will be sent as typed.", color = Safety.colors.warn)
+                if (problem != null) Text(problem, color = Safety.colors.alert)
+                else if (unused.isNotEmpty()) Text("Left blank in this message: " + unused.joinToString { "{${it.key}}" } + ".", color = Safety.colors.warn)
+                else if (unknown.isNotEmpty()) Text("Not recognised: " + unknown.joinToString { "{$it}" } + ". It will be sent as typed.", color = Safety.colors.warn)
             },
         )
         Spacer(Modifier.height(6.dp))
         Text("Tap to add", style = MaterialTheme.typography.labelMedium, color = Safety.colors.muted)
         Spacer(Modifier.height(8.dp))
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Templates.tokens.forEach { t ->
+            tokens.forEach { t ->
                 Text(
                     t.label,
                     style = MaterialTheme.typography.labelLarge,
@@ -616,11 +722,11 @@ fun WordingEditScreen(kindName: String, onBack: () -> Unit) {
         }
         Spacer(Modifier.height(10.dp))
         Text(
-            Templates.tokens.joinToString("\n") { "${it.label}: ${it.explanation}" },
+            tokens.joinToString("\n") { "${it.label}: ${it.explanation}" },
             style = MaterialTheme.typography.bodySmall, color = Safety.colors.muted,
         )
         Spacer(Modifier.height(18.dp))
-        PrimaryButton("Save", enabled = field.text.isNotBlank(), onClick = {
+        PrimaryButton("Save", enabled = problem == null, onClick = {
             repo.update { it.copy(wording = it.wording.set(kind, field.text.trim())) }; onBack()
         })
         Spacer(Modifier.height(8.dp))

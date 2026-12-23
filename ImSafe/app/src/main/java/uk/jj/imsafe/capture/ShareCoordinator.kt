@@ -21,6 +21,7 @@ import uk.jj.imsafe.data.Share
 import uk.jj.imsafe.data.ShareKind
 import uk.jj.imsafe.data.SmsKind
 import uk.jj.imsafe.data.Templates
+import uk.jj.imsafe.data.Wording
 import uk.jj.imsafe.data.reachable
 import uk.jj.imsafe.drive.DriveUploadWorker
 import uk.jj.imsafe.location.Fix
@@ -48,12 +49,16 @@ object ShareCoordinator {
         val settings = graph.settings.value
         val recipients = graph.contacts.all.reachable().filter { it.getsPhotoAndTaxi }
         val driveLink = photo != null && settings.driveConnected && settings.drivePhotoLinks
+        // Decided once, here: a practice photo stays a practice even if test mode ends before it's done.
+        val practice = settings.testMode(now)
 
         graph.shares.put(
             Share(
                 id = shareId, kind = kind, createdAt = now, photoPath = photo?.absolutePath,
                 battery = DeviceInfo.batteryPercent(app), recipients = recipients.map { it.id },
-                linkState = if (driveLink) LinkState.WAITING else LinkState.NOT_USED,
+                linkState = if (!driveLink) LinkState.NOT_USED else if (practice) LinkState.TEST else LinkState.WAITING,
+                test = practice, recipientNumbers = recipients.associate { it.id to it.number },
+                account = settings.driveEmail, linkRequestedAt = now,
             ),
         )
 
@@ -70,9 +75,11 @@ object ShareCoordinator {
                 it.copy(
                     latitude = firstFix?.latitude, longitude = firstFix?.longitude,
                     accuracyMetres = firstFix?.accuracyMetres, fixTime = firstFix?.time, plate = plate,
+                    locationInText = firstFix != null, locationSearchEnded = firstFix != null,
                 )
             }
-            val template = if (kind == ShareKind.TAXI) settings.wording.taxi else settings.wording.photo
+            val template = if (kind == ShareKind.TAXI) Wording.safe(SmsKind.TAXI, settings.wording.taxi)
+            else Wording.safe(SmsKind.PHOTO, settings.wording.photo)
             for (c in recipients) {
                 val body = Templates.render(
                     template,
@@ -84,16 +91,21 @@ object ShareCoordinator {
                     ),
                 )
                 val kindOfSms = if (kind == ShareKind.TAXI) SmsKind.TAXI else SmsKind.PHOTO
-                SmsSender.queue(app, SmsSender.newMessage(c.number, c.name, c.id, body, kindOfSms, shareId, now))
+                SmsSender.queue(app, SmsSender.newMessage(c.number, c.name, c.id, body, kindOfSms, shareId, now), practice)
             }
-            if (driveLink) DriveUploadWorker.enqueue(app, shareId)
+            if (driveLink && !practice) DriveUploadWorker.enqueue(app, shareId)
+            if (driveLink && practice) DriveUploadWorker.showPracticeLinks(app, shareId)
 
             // No location yet: keep looking for a minute and send it when found.
             if (firstFix == null) {
                 val late = fix.await() ?: Locator.current(app, 50_000) ?: Locator.lastKnown(app)
-                if (late != null) {
+                if (late == null) graph.shares.edit(shareId) { it.copy(locationSearchEnded = true) }
+                else {
                     graph.shares.edit(shareId) {
-                        it.copy(latitude = late.latitude, longitude = late.longitude, accuracyMetres = late.accuracyMetres, fixTime = late.time)
+                        it.copy(
+                            latitude = late.latitude, longitude = late.longitude, accuracyMetres = late.accuracyMetres,
+                            fixTime = late.time, locationSearchEnded = true,
+                        )
                     }
                     for (c in recipients) {
                         val body = Templates.render(
@@ -103,7 +115,7 @@ object ShareCoordinator {
                                 accuracyMetres = late.accuracyMetres, fixAgeMillis = late.ageMillis(),
                             ),
                         )
-                        SmsSender.queue(app, SmsSender.newMessage(c.number, c.name, c.id, body, SmsKind.LOCATION_FOLLOW_UP, shareId))
+                        SmsSender.queue(app, SmsSender.newMessage(c.number, c.name, c.id, body, SmsKind.LOCATION_FOLLOW_UP, shareId), practice)
                     }
                 }
             }

@@ -6,6 +6,7 @@ package uk.jj.imsafe
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
@@ -54,6 +55,7 @@ class WalkUiTest {
         g.pin.set("1234")
         g.duressPin.set("9999")
         g.journeys.current?.let { g.journeys.finish(it.id, EndReason.ENDED_BY_USER, 0) }
+        g.journeys.hidden?.let { g.journeys.finishHidden(it.id, 0) }
     }
 
     private fun show(content: @androidx.compose.runtime.Composable () -> Unit) {
@@ -114,7 +116,9 @@ class WalkUiTest {
 
     @Test fun checkScreenWrongThenRightPin() {
         val j = WalkEngine.start(app, null, 20, false, null)
-        WalkEngine.startCheck(app, Reason.TIME_UP)
+        // Time has run out.
+        WalkEngine.tick(app, j.dueAt)
+        g.journeys.edit(j.id) { it.copy(dueAt = System.currentTimeMillis() - 1_000, checkEndsAt = System.currentTimeMillis() + 60_000) }
         var closed = false
         show { EmergencyScreen(onClose = { closed = true }) }
         compose.onNodeWithText("Are you OK?").assertIsDisplayed()
@@ -132,24 +136,53 @@ class WalkUiTest {
         assertTrue(j.id == WalkEngine.current()!!.id)
     }
 
-    @Test fun dangerPinLooksLikeEnding() {
-        val j = WalkEngine.start(app, null, 20, false, null)
-        WalkEngine.startCheck(app, Reason.TIME_UP)
-        show { EmergencyScreen(onClose = {}) }
-        pin("9999")
-        compose.onNodeWithText("Walk ended").assertIsDisplayed()
-        compose.onNodeWithText("Glad you're safe.").assertIsDisplayed()
-        assertEquals(Phase.DURESS, WalkEngine.current()!!.phase)
-        assertEquals(1, g.outbox.all.count { it.kind == SmsKind.DURESS && it.shareId == "walk-" + j.id })
+    /** Everything a watcher can see on the screen now. */
+    private fun words(): List<String> = compose.onAllNodes(androidx.compose.ui.test.SemanticsMatcher("text") { true }).fetchSemanticsNodes()
+        .flatMap { n -> n.config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.Text).orEmpty().map { it.text } }
+
+    @Test fun dangerPinLooksExactlyLikeTheRealOne() {
+        fun walkThrough(code: String): List<List<String>> {
+            val seen = mutableListOf<List<String>>()
+            pin(code); seen += words()
+            compose.onNodeWithText("I'm there - end my walk").performClick()
+            compose.waitForIdle(); seen += words()
+            return seen
+        }
+        val due = System.currentTimeMillis() + 20 * 60_000L
+        val round = androidx.compose.runtime.mutableIntStateOf(0)
+        WalkEngine.start(app, null, 20, true, null)
+        WalkEngine.startCheck(app, Reason.STOPPED)
+        g.journeys.edit(WalkEngine.current()!!.id) { it.copy(dueAt = due) }
+        show { androidx.compose.runtime.key(round.intValue) { EmergencyScreen(onClose = {}) } }
+        val real = walkThrough("1234")
+        assertNull(WalkEngine.current())
+        assertNull(WalkEngine.hidden())
+
+        val j = WalkEngine.start(app, null, 20, true, null)
+        WalkEngine.startCheck(app, Reason.STOPPED)
+        g.journeys.edit(j.id) { it.copy(dueAt = due) }
+        compose.runOnIdle { round.intValue = 1 }
+        compose.waitForIdle()
+        val danger = walkThrough("9999")
+        assertEquals(real, danger)
+        // The walk has ended on screen, but the hidden alert carries on and nobody is told all is well.
+        assertNull(WalkEngine.current())
+        val h = WalkEngine.hidden()!!
+        assertEquals(Phase.DURESS, h.phase)
+        assertEquals(1, g.outbox.all.count { it.kind == SmsKind.DURESS && it.shareId == "walk-" + h.id })
+        assertEquals(0, g.outbox.all.count { it.kind == SmsKind.HOME_SAFE && it.shareId == "walk-" + j.id })
     }
 
     @Test fun alertScreenCancelsWithPin() {
         WalkEngine.startAlert(app, Reason.MANUAL)
         show { EmergencyScreen(onClose = {}) }
-        compose.onNodeWithText("Your contacts have been alerted").assertIsDisplayed()
+        // No text has gone yet, so it must not say one has.
+        assertTrue(compose.onAllNodesWithText("Your contacts have been alerted").fetchSemanticsNodes().isEmpty())
+        compose.onNodeWithText("Alerting your contacts…").assertIsDisplayed()
         compose.onNodeWithText("I'm OK - cancel the alert").performScrollTo().performClick()
         pin("1234")
         compose.onNodeWithText("Alert cancelled").assertIsDisplayed()
+        compose.onNodeWithText("Nobody had been told yet, so nothing more was sent.").assertIsDisplayed()
         assertNull(WalkEngine.current())
     }
 
@@ -166,13 +199,19 @@ class WalkUiTest {
         g.duressPin.clear()
         show { DangerPinScreen(onBack = {}) }
         compose.onNodeWithText("Set a danger PIN").performScrollTo().performClick()
+        // It asks who you are first.
+        compose.onNodeWithText("Enter your current PIN").assertIsDisplayed()
+        "1234".forEach { compose.onNodeWithText(it.toString()).performClick() }
+        compose.onNodeWithText("Check").performClick()
+        Thread.sleep(800)
+        compose.waitForIdle()
         "1234".forEach { compose.onNodeWithText(it.toString()).performClick() }
         compose.onNodeWithText("Next").performClick()
         "1234".forEach { compose.onNodeWithText(it.toString()).performClick() }
         compose.onNodeWithText("Confirm PIN").performClick()
         Thread.sleep(800)
         compose.waitForIdle()
-        compose.onNodeWithText("Choose a different PIN").assertIsDisplayed()
+        compose.onNodeWithText("Your danger PIN must be different from your normal PIN.").assertIsDisplayed()
         assertTrue(!g.duressPin.isSet)
     }
 

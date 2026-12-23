@@ -48,23 +48,38 @@ object PhoneNumbers {
     }
 }
 
-enum class ReplyMeaning { YES, NO, OTHER }
+enum class ReplyMeaning { YES, NO, UNCLEAR, OTHER }
 
+/**
+ * Reads the answer to an invite. Only a plain yes or no counts. Something that merely starts like
+ * one ("OK, but I can't", "No problem") is UNCLEAR and never changes who gets an alert.
+ */
 object Replies {
-    private val yesWords = setOf("yes", "y", "yeah", "yep", "yup", "ok", "okay", "accept", "accepted", "sure", "agreed", "aye")
+    private val yesWords = setOf("yes", "y", "yeah", "yep", "yup", "aye", "accept", "accepted", "agreed")
     private val noWords = setOf("no", "n", "nope", "nah", "stop", "decline", "declined", "refuse")
+    private val maybeWords = setOf("ok", "okay", "sure", "fine", "alright")
+    private val yesPhrases = setOf("i accept", "i agree", "i do", "yes i do", "ok yes", "okay yes", "sure yes", "yes no problem")
+    private val noPhrases = setOf("i decline", "id rather not", "rather not", "please stop", "no id rather not", "no i would rather not")
+    /** Words that can follow a plain answer without changing it. */
+    private val polite = setOf("please", "thanks", "thank", "you", "ta", "cheers", "of", "course", "x", "xx", "xxx")
+    private val yesExtra = polite + setOf("i", "accept", "agree", "thats", "that", "is", "ok", "okay", "fine", "happy", "to", "definitely")
+    private val noExtra = polite + setOf("sorry")
 
     fun meaning(body: String): ReplyMeaning {
         val words = body.lowercase()
+            .replace(Regex("['\u2019]"), "")
             .replace(Regex("[^a-z ]"), " ")
             .trim()
             .split(Regex("\\s+"))
             .filter { it.isNotEmpty() }
         if (words.isEmpty() || words.size > 6) return ReplyMeaning.OTHER
+        val all = words.joinToString(" ")
         val first = words.first()
+        val rest = words.drop(1)
         return when {
-            first in yesWords -> ReplyMeaning.YES
-            first in noWords -> ReplyMeaning.NO
+            all in yesPhrases || (first in yesWords && rest.all { it in yesExtra }) -> ReplyMeaning.YES
+            all in noPhrases || (first in noWords && rest.all { it in noExtra }) -> ReplyMeaning.NO
+            first in yesWords || first in noWords || first in maybeWords -> ReplyMeaning.UNCLEAR
             else -> ReplyMeaning.OTHER
         }
     }

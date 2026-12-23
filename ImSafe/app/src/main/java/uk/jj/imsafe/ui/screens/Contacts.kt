@@ -154,7 +154,8 @@ fun InviteSheet(contact: Contact, onDone: () -> Unit) {
             Text("Invite ${contact.firstName}", style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.height(6.dp))
             Text(
-                "This is the text ${contact.firstName} will get from your number. Nothing is sent until you tap Send invite.",
+                "This is the text ${contact.firstName} will get from your number. Nothing is sent until you tap Send invite." +
+                    (if (ImSafeApp.graph.settings.value.testMode()) " Test mode is on, but an invite is always real." else ""),
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(14.dp))

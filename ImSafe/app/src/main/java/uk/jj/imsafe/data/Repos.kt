@@ -4,6 +4,10 @@
 package uk.jj.imsafe.data
 
 import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import java.io.File
 import java.security.SecureRandom
@@ -80,9 +84,36 @@ class OutboxRepo(private val store: JsonStore<Outbox>) {
     fun get(id: String) = all.firstOrNull { it.id == id }
 
     fun put(msg: OutgoingSms) = store.update { box ->
-        val others = box.messages.filterNot { it.id == msg.id }
-        // Keep the newest 300 messages; older ones are only history.
-        box.copy(messages = (others + msg).sortedBy { it.createdAt }.takeLast(300))
+        // A newer location update replaces one to the same person that never left the phone.
+        val others = box.messages.filterNot { it.id == msg.id || (msg.kind == SmsKind.UPDATE && it.replacedBy(msg)) }
+        // Only finished messages are history, so only they're trimmed. Anything still waiting stays.
+        val (waiting, finished) = (others + msg).partition { it.waiting() }
+        box.copy(messages = (finished.sortedBy { it.createdAt }.takeLast(KEEP_FINISHED) + waiting).sortedBy { it.createdAt })
+    }
+
+    private fun OutgoingSms.replacedBy(newer: OutgoingSms) = kind == SmsKind.UPDATE && shareId == newer.shareId &&
+        contactId == newer.contactId && number == newer.number && createdAt <= newer.createdAt && !everSent &&
+        (state == SmsState.QUEUED || state == SmsState.FAILED || state == SmsState.NO_PERMISSION)
+
+    private fun OutgoingSms.waiting() = !superseded && System.currentTimeMillis() - createdAt < WAIT_MS &&
+        (state == SmsState.QUEUED || state == SmsState.FAILED || state == SmsState.SENDING || state == SmsState.NO_PERMISSION)
+
+    /** Saves several messages in one go, so either all of them are waiting or none are. */
+    fun putAll(list: List<OutgoingSms>) = store.update { box -> box.copy(messages = (box.messages + list).sortedBy { it.createdAt }) }
+
+    /**
+     * Marks messages that are no longer true, so they never go out late. One the phone is already
+     * sending is left to finish, but won't be tried again.
+     */
+    fun supersede(shareId: String, kinds: Set<SmsKind>) = store.update { box ->
+        box.copy(messages = box.messages.map {
+            if (it.shareId != shareId || it.kind !in kinds || it.superseded) it
+            else when (it.state) {
+                SmsState.QUEUED, SmsState.FAILED, SmsState.NO_PERMISSION -> it.copy(state = SmsState.CANCELLED, superseded = true)
+                SmsState.SENDING -> it.copy(superseded = true)
+                else -> it
+            }
+        })
     }
 
     fun edit(id: String, f: (OutgoingSms) -> OutgoingSms): OutgoingSms? {
@@ -94,6 +125,11 @@ class OutboxRepo(private val store: JsonStore<Outbox>) {
     }
 
     fun forShare(shareId: String) = all.filter { it.shareId == shareId }
+
+    private companion object {
+        const val KEEP_FINISHED = 300
+        const val WAIT_MS = 24L * 60 * 60 * 1000
+    }
 }
 
 class ShareRepo(private val store: JsonStore<ShareLog>) {
@@ -102,7 +138,20 @@ class ShareRepo(private val store: JsonStore<ShareLog>) {
     fun get(id: String) = all.firstOrNull { it.id == id }
     fun put(share: Share) = store.update { log ->
         val others = log.shares.filterNot { it.id == share.id }
-        log.copy(shares = (others + share).sortedBy { it.createdAt }.takeLast(100))
+        // The limit is for finished entries only. One with an upload still to do, or with its photo
+        // still on this phone, always stays, so no photo is left that History doesn't show.
+        val (keep, finished) = (others + share).partition { it.linkPending || it.photoPath?.let { p -> File(p).exists() } == true }
+        log.copy(shares = (finished.sortedBy { it.createdAt }.takeLast(100) + keep).sortedBy { it.createdAt })
+    }
+
+    /** Gives photos with no history entry one of their own, so they can be found again. */
+    fun recoverOrphans(dir: File, now: Long = System.currentTimeMillis()) {
+        val known = all.mapNotNull { it.photoPath }.toSet()
+        dir.listFiles().orEmpty()
+            .filter { it.isFile && it.length() > 0 && it.absolutePath !in known && now - it.lastModified() > 10 * 60_000L }
+            .forEach { f ->
+                put(Share(id = UUID.randomUUID().toString(), kind = ShareKind.PHOTO, createdAt = f.lastModified(), photoPath = f.absolutePath, recovered = true, locationSearchEnded = true))
+            }
     }
     fun edit(id: String, f: (Share) -> Share): Share? {
         var result: Share? = null
@@ -156,8 +205,47 @@ class PinStore(private val store: JsonStore<PinRecord>) {
 class JourneyRepo(private val store: JsonStore<JourneyState>) {
     val flow = store.flow
     val current: Journey? get() = store.value.current
+    val hidden: Journey? get() = store.value.hidden
 
-    fun start(j: Journey) = store.update { it.copy(current = j) }
+    init {
+        // Earlier versions kept a danger-PIN alert in the same place as the walk.
+        store.update { if (it.current?.phase == Phase.DURESS) it.copy(current = null, hidden = it.current) else it }
+    }
+
+    /** Starts [j] unless something is already running. True if it started. */
+    fun start(j: Journey): Boolean {
+        var started = false
+        store.update { if (it.current != null) it.also { started = false } else it.copy(current = j).also { started = true } }
+        return started
+    }
+
+    /**
+     * Sets [secret] running out of sight. With [keep], the walk on screen carries on, changed by
+     * [visible]; otherwise it's gone, as if it had been ended.
+     */
+    fun hide(secret: Journey, keep: Boolean, visible: (Journey) -> Journey) = store.update { st ->
+        val earlier = st.hidden?.takeIf { it.id != secret.id && !it.shadow }
+        st.copy(
+            current = if (keep) st.current?.let(visible) else null, hidden = secret,
+            history = if (earlier == null) st.history else (st.history + earlier.finished(EndReason.DURESS, System.currentTimeMillis())).takeLast(50),
+        )
+    }
+
+    fun editHidden(id: String, f: (Journey) -> Journey): Journey? {
+        var out: Journey? = null
+        store.update { st ->
+            val h = st.hidden
+            if (h == null || h.id != id) st else st.copy(hidden = f(h).also { out = it })
+        }
+        return out
+    }
+
+    fun finishHidden(id: String, now: Long) = store.update { st ->
+        val h = st.hidden
+        if (h == null || h.id != id) st else st.copy(hidden = null, history = (st.history + h.finished(EndReason.DURESS, now)).takeLast(50))
+    }
+
+    private fun Journey.finished(reason: EndReason, now: Long) = copy(phase = Phase.ENDED, endedAt = now, endReason = reason)
 
     /** Changes the live journey; does nothing if there isn't one or the id has moved on. */
     fun edit(id: String, f: (Journey) -> Journey): Journey? {
@@ -175,7 +263,7 @@ class JourneyRepo(private val store: JsonStore<JourneyState>) {
         store.update { st ->
             val c = st.current
             if (c == null || c.id != id) st else {
-                val ended = c.copy(phase = Phase.ENDED, endedAt = now, endReason = reason)
+                val ended = c.finished(reason, now)
                 out = ended
                 st.copy(current = null, history = (st.history + ended).takeLast(50))
             }
@@ -187,13 +275,52 @@ class JourneyRepo(private val store: JsonStore<JourneyState>) {
 /** One place that owns every store, created once by the Application. */
 class Graph(context: Context) {
     private val dir = File(context.filesDir, "data")
-    val settings = SettingsRepo(JsonStore(File(dir, "settings.json"), Settings.serializer()) { Settings() })
-    val contacts = ContactsRepo(JsonStore(File(dir, "contacts.json"), ContactList.serializer()) { ContactList() })
-    val outbox = OutboxRepo(JsonStore(File(dir, "outbox.json"), Outbox.serializer()) { Outbox() })
-    val shares = ShareRepo(JsonStore(File(dir, "shares.json"), ShareLog.serializer()) { ShareLog() })
-    val pin = PinStore(JsonStore(File(dir, "pin.json"), PinRecord.serializer()) { PinRecord() })
+    private val damageMarks = File(dir, "damaged.txt")
+
+    /** Names of stores that couldn't be read, until the user has been told. Survives a restart. */
+    private val _damaged = MutableStateFlow(
+        try { if (damageMarks.exists()) damageMarks.readLines().filter { it.isNotBlank() }.toSet() else emptySet() } catch (_: Exception) { emptySet() },
+    )
+    val damaged: StateFlow<Set<String>> = _damaged.asStateFlow()
+
+    private fun noteDamage(file: File) {
+        _damaged.value += file.name.removeSuffix(".json")
+        try { damageMarks.writeText(_damaged.value.joinToString("\n")) } catch (_: Exception) { }
+    }
+
+    fun damageSeen() {
+        _damaged.value = emptySet()
+        damageMarks.delete()
+    }
+
+    private fun <T> store(name: String, serializer: KSerializer<T>, default: () -> T) =
+        JsonStore(File(dir, "$name.json"), serializer, ::noteDamage, default)
+
+    val settings = SettingsRepo(store("settings", Settings.serializer()) { Settings() })
+    val contacts = ContactsRepo(store("contacts", ContactList.serializer()) { ContactList() })
+    val outbox = OutboxRepo(store("outbox", Outbox.serializer()) { Outbox() })
+    val shares = ShareRepo(store("shares", ShareLog.serializer()) { ShareLog() })
+    val pin = PinStore(store("pin", PinRecord.serializer()) { PinRecord() })
     /** The second PIN that looks like it cancels but sends a hidden alert. */
-    val duressPin = PinStore(JsonStore(File(dir, "duress.json"), PinRecord.serializer()) { PinRecord() })
-    val journeys = JourneyRepo(JsonStore(File(dir, "journey.json"), JourneyState.serializer()) { JourneyState() })
+    val duressPin = PinStore(store("duress", PinRecord.serializer()) { PinRecord() })
+    val journeys = JourneyRepo(store("journey", JourneyState.serializer()) { JourneyState() })
     val photosDir = File(context.filesDir, "photos").apply { mkdirs() }
+
+    /**
+     * Sets the normal PIN. False, with nothing changed, if it's the same as the danger PIN: the
+     * danger PIN would then only ever act as a normal cancel. Slow on purpose, so not for the main thread.
+     */
+    fun setPin(p: String): Boolean {
+        if (duressPin.isSet && duressPin.check(p)) return false
+        pin.set(p)
+        return true
+    }
+
+    /** Sets the danger PIN. False, with nothing changed, if it's the same as the normal PIN. */
+    fun setDangerPin(p: String): Boolean {
+        if (pin.check(p)) return false
+        duressPin.set(p)
+        settings.update { it.copy(dangerPinClash = false) }
+        return true
+    }
 }

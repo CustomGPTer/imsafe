@@ -23,8 +23,8 @@ android {
         applicationId = "uk.jj.imsafe"
         minSdk = 29
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.0.3"
+        versionCode = 7
+        versionName = "1.0.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
         // Phones only: leaves out the large emulator copies of the plate-reading library.
@@ -49,9 +49,7 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             if (signingConfigs.getByName("release").storeFile != null) signingConfig = signingConfigs.getByName("release")
         }
-        debug {
-            if (signingConfigs.getByName("release").storeFile != null) signingConfig = signingConfigs.getByName("release")
-        }
+        // Test builds use Android's own debug key. The release key is only ever used for a release.
     }
 
     compileOptions {

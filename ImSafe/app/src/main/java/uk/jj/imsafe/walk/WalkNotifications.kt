@@ -26,6 +26,7 @@ object WalkNotifications {
     const val ID_SERVICE = 5001
     private const val ID_RESTART = 5002
     private const val ID_ENDED = 5003
+    private const val ID_EXPIRED = 5004
 
     fun createChannels(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java)
@@ -64,7 +65,7 @@ object WalkNotifications {
      * A separate, loud notification for a check or an alert. Posting it fresh is what makes
      * Android open the full-screen check over the lock screen. Null when nothing is urgent.
      */
-    fun urgent(context: Context, j: Journey): Notification? {
+    fun urgent(context: Context, j: Journey, update: Boolean = false): Notification? {
         return when (j.phase) {
             Phase.CHECKING -> NotificationCompat.Builder(context, CH_CHECK)
                 .setSmallIcon(R.drawable.ic_notification)
@@ -79,14 +80,16 @@ object WalkNotifications {
                 .build()
             Phase.ALERTING -> NotificationCompat.Builder(context, CH_CHECK)
                 .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle("Alert sent to your contacts")
+                .setContentTitle(AlertStatus.now(context, j).short)
                 .setContentText("Tap to see who's been told, or to cancel with your PIN.")
+                .setOnlyAlertOnce(update)
                 .setCategory(NotificationCompat.CATEGORY_ALARM)
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setOngoing(true)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setContentIntent(open(context, 13, EmergencyActivity::class.java))
-                .setFullScreenIntent(open(context, 18, EmergencyActivity::class.java), true)
+                // New words on a notification that's already showing must not open the screen again.
+                .apply { if (!update) setFullScreenIntent(open(context, 18, EmergencyActivity::class.java), true) }
                 .build()
             else -> null
         }
@@ -98,7 +101,7 @@ object WalkNotifications {
         return when (j.phase) {
             Phase.CHECKING, Phase.ALERTING -> NotificationCompat.Builder(context, CH_WALK)
                 .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle(if (j.phase == Phase.CHECKING) "Are you OK?" else "Alert sent to your contacts")
+                .setContentTitle(if (j.phase == Phase.CHECKING) "Are you OK?" else AlertStatus.now(context, j).short)
                 .setContentText("Tap to open ImSafe.")
                 .setOngoing(true)
                 .setSilent(true)
@@ -124,7 +127,7 @@ object WalkNotifications {
                 .setContentIntent(open(context, 20, MainActivity::class.java, "shift"))
                 .addAction(0, "Check in now", PendingIntent.getBroadcast(
                     context, 21,
-                    Intent(context, WalkActionReceiver::class.java).setAction(WalkActionReceiver.ACTION_CHECK_IN),
+                    WalkActionReceiver.intent(context, WalkActionReceiver.ACTION_CHECK_IN, j.id),
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                 ))
                 .build()
@@ -139,7 +142,7 @@ object WalkNotifications {
                 .setContentIntent(open(context, 14, MainActivity::class.java, "walk"))
                 .addAction(0, "Add 10 min", PendingIntent.getBroadcast(
                     context, 15,
-                    Intent(context, WalkActionReceiver::class.java).setAction(WalkActionReceiver.ACTION_ADD_TEN),
+                    WalkActionReceiver.intent(context, WalkActionReceiver.ACTION_ADD_TEN, j.id),
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                 ))
                 .build()
@@ -159,6 +162,33 @@ object WalkNotifications {
             .build()
         NotificationManagerCompat.from(context).notify(ID_RESTART, n)
     }
+
+    @SuppressLint("MissingPermission")
+    private fun simple(context: Context, id: Int, title: String, text: String, target: PendingIntent) {
+        if (!Need.NOTIFICATIONS.granted(context)) return
+        val n = NotificationCompat.Builder(context, CH_CHECK)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(target)
+            .build()
+        NotificationManagerCompat.from(context).notify(id, n)
+    }
+
+    fun alertExpired(context: Context) = simple(
+        context, ID_EXPIRED, "Your alert has stopped repeating",
+        "Alerts stop after ${WalkEngine.ALERT_MAX_HOURS} hours. Open ImSafe to start a new one, or to tell your contacts you're OK.",
+        open(context, 22, EmergencyActivity::class.java),
+    )
+
+    fun practiceOver(context: Context) = simple(
+        context, ID_ENDED, "Practice finished",
+        "Test mode has ended, so your practice has too. ImSafe isn't watching over you now. Start again if you need it.",
+        open(context, 23, MainActivity::class.java),
+    )
 
     @SuppressLint("MissingPermission")
     fun arrived(context: Context) {

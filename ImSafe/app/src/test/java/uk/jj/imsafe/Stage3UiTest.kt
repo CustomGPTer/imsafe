@@ -60,6 +60,7 @@ class Stage3UiTest {
         g.pin.set("1234")
         g.duressPin.set("9999")
         g.journeys.current?.let { g.journeys.finish(it.id, EndReason.ENDED_BY_USER, 0) }
+        g.journeys.hidden?.let { g.journeys.finishHidden(it.id, 0) }
     }
 
     private fun show(content: @androidx.compose.runtime.Composable () -> Unit) {
@@ -93,7 +94,10 @@ class Stage3UiTest {
         pin("9999")
         compose.onNodeWithText("Checked in").assertIsDisplayed()
         compose.onNodeWithText("Next check-in at", substring = true).assertIsDisplayed()
-        assertEquals(Phase.DURESS, WalkEngine.current()!!.phase)
+        assertEquals(Phase.DURESS, WalkEngine.hidden()!!.phase)
+        // The shift carries on showing, exactly as after the real PIN.
+        assertEquals(Phase.WALKING, WalkEngine.current()!!.phase)
+        assertEquals(1, WalkEngine.current()!!.checkIns)
     }
 
     @Test fun panicCheckCancelsAndDangerPinLooksTheSame() {
@@ -139,7 +143,7 @@ class Stage3UiTest {
         assertTrue(g.settings.value.shakeTrigger)
         compose.onNodeWithText("Press power 5 times").performClick()
         assertTrue(g.settings.value.powerTrigger)
-        compose.onNodeWithText("Samsung and other phones").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Try it on your phone first").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("None").performScrollTo().performClick()
         assertEquals(0, g.settings.value.panicCountdown)
     }
@@ -188,10 +192,10 @@ class Stage3UiTest {
     @Test fun sirenScreenStopsAndAlerts() {
         var stopped = false
         var alerted = false
-        show { SirenScreen(flash = false, onStop = { stopped = true }, onAlert = { alerted = true }) }
+        show { SirenScreen(flash = false, onStop = { stopped = true }, onAlert = { alerted = true; WalkEngine.startAlert(app, Reason.MANUAL) }) }
         compose.onNodeWithText("Alert my contacts too").performClick()
         assertTrue(alerted)
-        compose.onNodeWithText("Your contacts are being alerted").assertIsDisplayed()
+        compose.onNodeWithText("Alerting your contacts…").assertIsDisplayed()
         compose.onNodeWithText("STOP").performClick()
         assertTrue(stopped)
     }

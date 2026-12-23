@@ -67,7 +67,8 @@ import uk.jj.imsafe.ImSafeApp
 import uk.jj.imsafe.capture.CaptureActivity
 import uk.jj.imsafe.data.Contact
 import uk.jj.imsafe.data.ContactStatus
-import uk.jj.imsafe.data.LinkState
+import uk.jj.imsafe.data.ShareStatus
+import uk.jj.imsafe.data.Tone
 import uk.jj.imsafe.data.Outbox
 import uk.jj.imsafe.data.Settings
 import uk.jj.imsafe.data.Share
@@ -76,7 +77,9 @@ import uk.jj.imsafe.data.SmsKind
 import uk.jj.imsafe.data.SmsState
 import uk.jj.imsafe.data.Templates
 import uk.jj.imsafe.data.reachable
+import uk.jj.imsafe.location.LocationAccess
 import uk.jj.imsafe.location.Locator
+import uk.jj.imsafe.sms.SmsOutlook
 import uk.jj.imsafe.sms.SmsSender
 import uk.jj.imsafe.system.Need
 import uk.jj.imsafe.ui.components.Avatar
@@ -114,6 +117,16 @@ fun findProblems(context: Context, settings: Settings, contacts: List<Contact>, 
         "sms", Severity.BLOCKER, Icons.Rounded.Sms, "Texts can't be sent",
         "ImSafe isn't allowed to send texts yet, so your contacts won't hear from you.", "Fix this", "permissions",
     )
+    val damaged = ImSafeApp.graph.damaged.value
+    if (damaged.isNotEmpty()) out.add(0, Problem(
+        "damaged", Severity.BLOCKER, Icons.Rounded.ErrorOutline, "Some of ImSafe's data was damaged",
+        "Check ${damaged.map { damageText(it) }.distinct().joinToString(", ")}. Anything that could be read was kept, and a copy of the damaged file is still on the phone.",
+        "I've checked", DAMAGE_SEEN,
+    ))
+    if (Locator.access(context) == LocationAccess.APPROXIMATE) out += Problem(
+        "approx", Severity.WARNING, Icons.Rounded.LocationOff, "Location is approximate",
+        "Your messages can only say roughly where you are, and walks can't end by themselves.", "Fix this", "permissions",
+    )
     if (!Locator.hasPermission(context)) out += Problem(
         "loc", Severity.BLOCKER, Icons.Rounded.LocationOff, "Location isn't allowed",
         "Your messages can't say where you are.", "Fix this", "permissions",
@@ -126,13 +139,26 @@ fun findProblems(context: Context, settings: Settings, contacts: List<Contact>, 
         "Walk me home needs them to show \"Are you OK?\" when your phone is locked.", "Fix this", "permissions",
     )
     val now = System.currentTimeMillis()
-    val stuck = outbox.messages.count {
-        now - it.createdAt < SmsSender.GIVE_UP_AFTER_MS && (it.state == SmsState.FAILED || it.state == SmsState.NO_PERMISSION)
-    }
-    if (stuck > 0) out += Problem(
+    val recent = outbox.messages.filter { now - it.createdAt < SmsSender.GIVE_UP_AFTER_MS }
+    val retrying = recent.count { it.state == SmsState.FAILED && SmsSender.outlook(it, now) == SmsOutlook.RETRYING }
+    val blocked = recent.count { SmsSender.outlook(it, now) == SmsOutlook.NEEDS_PERMISSION }
+    val gaveUp = recent.count { it.state == SmsState.FAILED && SmsSender.outlook(it, now) == SmsOutlook.GAVE_UP }
+    if (gaveUp > 0) out += Problem(
+        "gaveup", Severity.WARNING, Icons.Rounded.ErrorOutline,
+        if (gaveUp == 1) "1 text didn't go" else "$gaveUp texts didn't go",
+        "ImSafe has stopped trying. Let them know another way, or try again from History.", "See history", "history",
+    )
+    if (retrying > 0) out += Problem(
         "stuck", Severity.WARNING, Icons.Rounded.Schedule,
-        if (stuck == 1) "1 text is waiting to go" else "$stuck texts are waiting to go",
-        "ImSafe keeps trying by itself. They'll go as soon as there's signal.", "See history", "history",
+        if (retrying == 1) "1 text hasn't gone yet" else "$retrying texts haven't gone yet",
+        if (recent.any { it.state == SmsState.FAILED && it.lastError?.contains("signal", ignoreCase = true) == true })
+            "ImSafe keeps trying by itself. They'll go as soon as there's signal." else "ImSafe keeps trying by itself.",
+        "See history", "history",
+    )
+    if (blocked > 0) out += Problem(
+        "blocked", Severity.WARNING, Icons.Rounded.Schedule,
+        if (blocked == 1) "1 text is waiting for permission" else "$blocked texts are waiting for permission",
+        "They go as soon as you allow ImSafe to send texts.", "Fix this", "permissions",
     )
     if (settings.driveConnected && settings.driveNeedsSignIn) out += Problem(
         "drive", Severity.WARNING, Icons.Rounded.CloudOff, "Photo links paused",
@@ -145,6 +171,18 @@ fun findProblems(context: Context, settings: Settings, contacts: List<Contact>, 
         "They still get your messages. Ask them to reply YES to the invite, or tick them yourself.", "Contacts", "contacts",
     )
     return out
+}
+
+/** Not a screen: tapping it means the user has read the warning about damaged data. */
+private const val DAMAGE_SEEN = "damage-seen"
+
+private fun damageText(store: String) = when (store) {
+    "contacts" -> "your contacts"
+    "settings" -> "your settings"
+    "pin" -> "your PIN"
+    "duress" -> "your danger PIN"
+    "journey" -> "whether a walk was running"
+    else -> "your history"
 }
 
 private fun greeting(): String = when (Calendar.getInstance().get(Calendar.HOUR_OF_DAY)) {
@@ -162,7 +200,8 @@ fun HomeScreen(onNavigate: (String) -> Unit) {
     val outbox by graph.outbox.flow.collectAsStateWithLifecycle()
     val shares by graph.shares.flow.collectAsStateWithLifecycle()
     val tick = rememberResumeTick()
-    val problems = remember(tick, settings, contacts, outbox) { findProblems(context, settings, contacts.contacts, outbox) }
+    val damaged by graph.damaged.collectAsStateWithLifecycle()
+    val problems = remember(tick, settings, contacts, outbox, damaged) { findProblems(context, settings, contacts.contacts, outbox) }
     var firstUse by rememberSaveable { mutableStateOf<String?>(null) }
 
     fun open(kind: ShareKind) {
@@ -205,7 +244,7 @@ fun HomeScreen(onNavigate: (String) -> Unit) {
                 else -> onNavigate("walk")
             }
         })
-        else StatusCard(problems, contacts.contacts.reachable().size, onNavigate)
+        else StatusCard(problems, contacts.contacts.reachable().size) { if (it == DAMAGE_SEEN) graph.damageSeen() else onNavigate(it) }
         Spacer(Modifier.height(14.dp))
         if (walk == null) {
             WalkTile(onClick = {
@@ -364,7 +403,7 @@ private fun ActiveWalkCard(j: uk.jj.imsafe.data.Journey, onOpen: () -> Unit) {
             Text(
                 when (j.phase) {
                     uk.jj.imsafe.data.Phase.CHECKING -> "Are you OK?"
-                    uk.jj.imsafe.data.Phase.ALERTING -> "Alert sent"
+                    uk.jj.imsafe.data.Phase.ALERTING -> if (j.alertExpiredAt != null) "Alert stopped" else if (j.test) "Practice alert" else "Alert on"
                     else -> if (j.kind == uk.jj.imsafe.data.JourneyKind.LONE_WORK) "Lone working"
                     else j.destination?.let { "Walking to ${it.name}" } ?: "Walk me home is on"
                 },
@@ -519,8 +558,10 @@ fun shareSummary(s: Share, outbox: Outbox): Pair<String, Color?> {
     val msgs = outbox.messages.filter { it.shareId == s.id && it.kind == mainKind }
     val ok = msgs.count { it.state == SmsState.SENT || it.state == SmsState.DELIVERED }
     return when {
+        s.recovered -> "Found on this phone" to null
         msgs.isEmpty() -> "No contacts" to null
-        ok == msgs.size -> (if (s.linkState == LinkState.SENT) "Sent with photo link" else "Sent to ${msgs.size}") to null
+        ok == msgs.size -> (if (ShareStatus.link(s, outbox.messages).second == Tone.GOOD) "Sent with photo link" else "Sent to ${msgs.size}") to null
+        msgs.all { it.state == SmsState.TEST } -> "Practice" to null
         msgs.any { it.state == SmsState.NO_PERMISSION } -> "Texts not allowed" to Color.Unspecified
         else -> "$ok of ${msgs.size} sent" to Color.Unspecified
     }

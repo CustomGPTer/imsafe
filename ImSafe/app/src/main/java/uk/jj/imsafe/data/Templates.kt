@@ -64,6 +64,7 @@ object Templates {
         Reason.PANIC -> "used their panic trigger and didn't cancel it"
         Reason.CHECK_IN -> "missed a lone-working check-in"
         Reason.FALL -> "may have had a fall and didn't answer a check"
+        Reason.LOST_LOCATION -> "didn't answer a check after their phone lost its location"
     }
 
     const val LOCATION_FOLLOW_UP =
@@ -92,7 +93,7 @@ object Templates {
         val lat = v.latitude
         val lon = v.longitude
         if (lat == null || lon == null) {
-            return "Location not found yet, it will follow in another text."
+            return "Location not found yet. If it's found, it will follow in another text."
         }
         val sb = StringBuilder("Location: ").append(mapLink(lat, lon))
         val details = mutableListOf<String>()

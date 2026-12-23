@@ -114,6 +114,9 @@ fun rememberDriveConnector(): DriveConnector {
         disconnect = {
             scope.launch {
                 busy = true
+                // First, so nothing can finish uploading while Google is being told.
+                ImSafeApp.graph.settings.update { it.copy(driveConnected = false) }
+                DriveUploadWorker.cancelAll(context, "Stopped: Google Drive was disconnected")
                 (DriveClient.authorize(context) as? AuthOutcome.Token)?.let {
                     DriveClient.revoke(it.accessToken)
                     DriveClient.forgetToken(context, it.accessToken)
@@ -129,6 +132,7 @@ fun rememberDriveConnector(): DriveConnector {
 fun DriveSettingsScreen(onBack: () -> Unit, onHelp: () -> Unit) {
     val settings by ImSafeApp.graph.settings.flow.collectAsStateWithLifecycle()
     val drive = rememberDriveConnector()
+    val context = LocalContext.current
     val repo = ImSafeApp.graph.settings
     Scaffold(topBar = { TopBar("Google Drive", onBack) }, containerColor = MaterialTheme.colorScheme.background) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
@@ -164,7 +168,10 @@ fun DriveSettingsScreen(onBack: () -> Unit, onHelp: () -> Unit) {
             GroupCard {
                 SettingRow(
                     "Send photo links", "Each photo is uploaded and your contacts get a second text with a link to it.",
-                    checked = settings.drivePhotoLinks, onCheckedChange = { v -> repo.update { it.copy(drivePhotoLinks = v) } },
+                    checked = settings.drivePhotoLinks, onCheckedChange = { v ->
+                        repo.update { it.copy(drivePhotoLinks = v) }
+                        if (!v) DriveUploadWorker.cancelAll(context, "Stopped: photo links were switched off")
+                    },
                 )
                 Divider()
                 SettingRow(
@@ -181,7 +188,7 @@ fun DriveSettingsScreen(onBack: () -> Unit, onHelp: () -> Unit) {
                 SecondaryButton("Disconnect Google Drive", onClick = drive.disconnect, enabled = !drive.busy)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "Photos already in your Drive stay there.",
+                    "Photos already in your Drive stay there. Any still waiting to upload are stopped; you can send them again from History.",
                     style = MaterialTheme.typography.bodySmall, color = Safety.colors.muted, modifier = Modifier.padding(horizontal = 4.dp),
                 )
             }

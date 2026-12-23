@@ -9,7 +9,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
-import uk.jj.imsafe.ImSafeApp
 import uk.jj.imsafe.MainActivity
 import uk.jj.imsafe.data.Phase
 
@@ -19,6 +18,7 @@ import uk.jj.imsafe.data.Phase
  */
 object Alarms {
     private const val REQUEST = 4100
+    private const val SOONEST_MS = 400L
 
     private fun pending(context: Context): PendingIntent = PendingIntent.getBroadcast(
         context, REQUEST,
@@ -26,9 +26,11 @@ object Alarms {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    fun schedule(context: Context, at: Long?) {
+    fun schedule(context: Context, due: Long?) {
         val am = context.getSystemService(AlarmManager::class.java) ?: return
         val pi = pending(context)
+        // An alarm in the past fires at once, so one that kept being set again would never rest.
+        val at = due?.let { maxOf(it, System.currentTimeMillis() + SOONEST_MS) }
         if (at == null) {
             am.cancel(pi)
             return
@@ -50,7 +52,7 @@ object Alarms {
     }
 
     /** Fires the walk alarm almost at once, so the receiver can start the service. */
-    fun kick(context: Context) = schedule(context, System.currentTimeMillis() + 400)
+    fun kick(context: Context) = schedule(context, System.currentTimeMillis() + SOONEST_MS)
 
     fun canBeExact(context: Context): Boolean {
         val am = context.getSystemService(AlarmManager::class.java) ?: return false
@@ -77,11 +79,11 @@ class WalkBootReceiver : BroadcastReceiver() {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != "android.intent.action.QUICKBOOT_POWERON") return
         uk.jj.imsafe.system.PanicService.sync(context)
         uk.jj.imsafe.widgets.Widgets.updateAll(context)
-        val j = ImSafeApp.graph.journeys.current ?: return
-        if (j.phase == Phase.ENDED) return
+        if (!WalkEngine.serviceNeeded()) return
         WalkEngine.tick(context)
         Alarms.schedule(context, WalkEngine.nextEventAt())
         JourneyService.sync(context)
-        WalkNotifications.restarted(context)
+        // Only about a walk the user can see. A hidden alert carries on without a word.
+        if (WalkEngine.current()?.phase == Phase.WALKING) WalkNotifications.restarted(context)
     }
 }

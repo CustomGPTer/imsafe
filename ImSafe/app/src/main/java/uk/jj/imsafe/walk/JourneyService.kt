@@ -10,9 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
-import android.media.AudioAttributes
 import android.media.MediaPlayer
-import android.media.RingtoneManager
 import android.os.Build
 import android.os.IBinder
 import android.os.Looper
@@ -34,13 +32,23 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import uk.jj.imsafe.ImSafeApp
 import uk.jj.imsafe.data.Phase
 import uk.jj.imsafe.location.Fix
 import uk.jj.imsafe.location.Locator
 import uk.jj.imsafe.system.DeviceInfo
+
+enum class FallWatch { OFF, WATCHING, PAUSED, UNAVAILABLE }
 
 /**
  * Runs for the length of a walk or alert. It keeps finding your location, keeps the clock
@@ -60,6 +68,10 @@ class JourneyService : Service(), android.hardware.SensorEventListener {
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastPhase: Phase? = null
     private var shownId: String? = null
+    private var shownAlert: String? = null
+    private var shownDue = 0L
+    /** Wakes the clock early when something changes, e.g. a hold-mode countdown starting. */
+    private val nudge = Channel<Unit>(Channel.CONFLATED)
     @Volatile private var locating = false
 
     private val locationCallback = object : LocationCallback() {
@@ -82,11 +94,19 @@ class JourneyService : Service(), android.hardware.SensorEventListener {
     override fun onCreate() {
         super.onCreate()
         ContextCompat.registerReceiver(this, shutdownReceiver, IntentFilter(Intent.ACTION_SHUTDOWN), ContextCompat.RECEIVER_NOT_EXPORTED)
-        WalkEngine.onChanged = { scope.launch { refresh() } }
+        WalkEngine.onChanged = { scope.launch { refresh() }; nudge.trySend(Unit) }
+        // Fall detection can be switched on or off in the middle of a shift.
+        scope.launch {
+            ImSafeApp.graph.settings.flow.map { it.fallDetection }.distinctUntilChanged().drop(1).collect { refresh() }
+        }
+        // The alert notification says what has really happened, so it follows the texts and calls.
+        scope.launch {
+            ImSafeApp.graph.outbox.flow.collect { if (WalkEngine.current()?.phase == Phase.ALERTING) showAlertProgress() }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val j = WalkEngine.current()
+        val j = shown()
         if (j == null) {
             // Must still go into the foreground once before stopping, or Android counts it as a failure.
             goForeground(null)
@@ -119,27 +139,51 @@ class JourneyService : Service(), android.hardware.SensorEventListener {
         }
     }
 
+    /** What the service is running for: the walk on screen, or else a hidden alert. */
+    private fun shown(): uk.jj.imsafe.data.Journey? = if (!WalkEngine.serviceNeeded()) null
+        else WalkEngine.current()?.takeIf { it.alertExpiredAt == null } ?: WalkEngine.hidden()
+
     private suspend fun tickLoop() {
         while (scope.isActive) {
-            val j = WalkEngine.current() ?: break
-            WalkEngine.tick(applicationContext)
+            val j = shown() ?: break
+            val next = WalkEngine.tick(applicationContext)
+            WalkEngine.onBattery(applicationContext, DeviceInfo.batteryPercent(applicationContext))
             val urgent = j.phase == Phase.CHECKING || j.phase == Phase.ALERTING
-            delay(if (urgent) 1_000 else 5_000)
+            val wait = if (urgent) 1_000L else 5_000L
+            val due = next?.let { (it - System.currentTimeMillis()).coerceAtLeast(100L) } ?: wait
+            withTimeoutOrNull(minOf(wait, due)) { nudge.receive() }
         }
         stopEverything()
+    }
+
+    @Synchronized
+    private fun showAlertProgress() {
+        val j = WalkEngine.current() ?: return
+        if (j.phase != Phase.ALERTING || j.alertExpiredAt != null || lastPhase != Phase.ALERTING) return
+        val words = AlertStatus.now(this, j).short
+        if (words == shownAlert) return
+        shownAlert = words
+        try {
+            val nm = NotificationManagerCompat.from(this)
+            nm.notify(WalkNotifications.ID_SERVICE, WalkNotifications.forJourney(this, j))
+            WalkNotifications.urgent(this, j, update = true)?.let { nm.notify(WalkNotifications.ID_URGENT, it) }
+        } catch (_: SecurityException) {
+        }
     }
 
     /** Brings sound, location, calls and the notification in line with the walk. */
     @Synchronized
     private fun refresh() {
-        val j = WalkEngine.current()
-        if (j == null || j.phase == Phase.ENDED) {
+        val j = shown()
+        if (j == null) {
             stopEverything(); return
         }
         val phase = j.phase
-        if (phase != lastPhase || j.id != shownId) {
+        if (phase != lastPhase || j.id != shownId || (phase == Phase.WALKING && j.dueAt != shownDue)) {
+            shownDue = j.dueAt
             lastPhase = phase
             shownId = j.id
+            shownAlert = if (phase == Phase.ALERTING) AlertStatus.now(this, j).short else null
             try {
                 val nm = NotificationManagerCompat.from(this)
                 nm.notify(WalkNotifications.ID_SERVICE, WalkNotifications.forJourney(this, j))
@@ -163,12 +207,14 @@ class JourneyService : Service(), android.hardware.SensorEventListener {
         if (phase == Phase.CHECKING || phase == Phase.ALERTING) holdWakeLock() else releaseWakeLock()
         startLocation(
             when {
-                phase != Phase.WALKING -> MODE_FAST
+                phase != Phase.WALKING || WalkEngine.hidden() != null -> MODE_FAST
                 j.kind == uk.jj.imsafe.data.JourneyKind.LONE_WORK -> MODE_SLOW
                 else -> MODE_NORMAL
             },
         )
-        setFallWatch(phase == Phase.WALKING && j.kind == uk.jj.imsafe.data.JourneyKind.LONE_WORK && ImSafeApp.graph.settings.value.fallDetection)
+        val wantsFall = j.kind == uk.jj.imsafe.data.JourneyKind.LONE_WORK && ImSafeApp.graph.settings.value.fallDetection
+        setFallWatch(phase == Phase.WALKING && wantsFall)
+        if (wantsFall && phase != Phase.WALKING) _fallWatch.value = FallWatch.PAUSED
         if (phase == Phase.ALERTING && calls?.isActive != true) calls = scope.launch { ringRounds() }
         if (phase != Phase.ALERTING) calls?.cancel()
     }
@@ -181,13 +227,21 @@ class JourneyService : Service(), android.hardware.SensorEventListener {
             val speaker = ImSafeApp.graph.settings.value.speakerOnCalls
             for (c in WalkEngine.alertContacts()) {
                 if (!WalkEngine.isAlerting(j.id)) return
-                if (ImSafeApp.graph.settings.value.testMode()) {
-                    // Test mode: nobody is rung; just let the round take a moment.
+                if (j.test) {
+                    // Practice: nobody is rung; just let the round take a moment.
                     delay(4_000); continue
                 }
-                if (!Caller.place(applicationContext, c.number, speaker)) return
-                Caller.waitForCallToEnd(applicationContext)
-                delay(8_000)
+                if (Caller.place(applicationContext, c.number, speaker)) {
+                    WalkEngine.callPlaced(j.id, c.id, true)
+                    Caller.waitForCallToEnd(applicationContext)
+                    delay(8_000)
+                } else {
+                    // This call wouldn't start, but the next person may still be reachable.
+                    WalkEngine.callPlaced(j.id, c.id, false)
+                    if (!Caller.canCall(applicationContext)) return
+                    delay(1_000)
+                }
+                showAlertProgress()
             }
         }
     }
@@ -216,10 +270,14 @@ class JourneyService : Service(), android.hardware.SensorEventListener {
     /** Fall detection on a lone-working shift: keeps the motion sensor (and the phone) awake. */
     @SuppressLint("WakelockTimeout")
     private fun setFallWatch(on: Boolean) {
-        val sm = getSystemService(android.hardware.SensorManager::class.java) ?: return
+        val sm = getSystemService(android.hardware.SensorManager::class.java)
+        if (sm == null) {
+            _fallWatch.value = if (on) FallWatch.UNAVAILABLE else FallWatch.OFF; return
+        }
         if (on && !fallOn) {
-            val acc = sm.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER) ?: return
-            fallOn = sm.registerListener(this, acc, android.hardware.SensorManager.SENSOR_DELAY_GAME)
+            val acc = sm.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER)
+            fallOn = acc != null && sm.registerListener(this, acc, android.hardware.SensorManager.SENSOR_DELAY_GAME)
+            _fallWatch.value = if (fallOn) FallWatch.WATCHING else FallWatch.UNAVAILABLE
             if (fallOn && motionLock?.isHeld != true) {
                 motionLock = getSystemService(PowerManager::class.java)
                     ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ImSafe:fall")?.apply { acquire(14 * 60 * 60_000L) }
@@ -229,7 +287,8 @@ class JourneyService : Service(), android.hardware.SensorEventListener {
             fallOn = false
             motionLock?.let { if (it.isHeld) it.release() }
             motionLock = null
-        }
+            _fallWatch.value = FallWatch.OFF
+        } else if (!on) _fallWatch.value = FallWatch.OFF
     }
 
     override fun onSensorChanged(event: android.hardware.SensorEvent) {
@@ -252,22 +311,13 @@ class JourneyService : Service(), android.hardware.SensorEventListener {
         val s = ImSafeApp.graph.settings.value
         if (!quiet && s.checkAlarm == uk.jj.imsafe.data.CheckAlarm.SOUND_AND_VIBRATE && player == null) {
             try {
-                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                player = MediaPlayer().apply {
-                    setAudioAttributes(
-                        AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build(),
-                    )
-                    setDataSource(applicationContext, uri)
-                    isLooping = true
-                    prepare()
-                    start()
-                }
+                player = uk.jj.imsafe.system.AlarmVolume.player(applicationContext).apply { start() }
             } catch (_: Exception) {
                 player = null
             }
         }
+        // A panic during a check that was already sounding goes quiet too.
+        if (quiet) stopPlayer()
         if (!vibrating) {
             vibrator()?.let { v ->
                 val pattern = longArrayOf(0, 700, 400, 700, 400, 1200, 800)
@@ -277,7 +327,7 @@ class JourneyService : Service(), android.hardware.SensorEventListener {
         }
     }
 
-    private fun stopAlarmSound() {
+    private fun stopPlayer() {
         player?.let {
             try {
                 it.stop()
@@ -286,6 +336,10 @@ class JourneyService : Service(), android.hardware.SensorEventListener {
             it.release()
         }
         player = null
+    }
+
+    private fun stopAlarmSound() {
+        stopPlayer()
         if (vibrating) vibrator()?.cancel()
         vibrating = false
     }
@@ -337,10 +391,13 @@ class JourneyService : Service(), android.hardware.SensorEventListener {
         private const val MODE_NORMAL = 1
         private const val MODE_SLOW = 2
 
+        private val _fallWatch = MutableStateFlow(FallWatch.OFF)
+        /** What fall detection is really doing, not just whether it's switched on. */
+        val fallWatch: StateFlow<FallWatch> = _fallWatch.asStateFlow()
+
         /** Starts the service when a walk is running; it stops itself when there isn't one. */
         fun sync(context: Context) {
-            val j = ImSafeApp.graph.journeys.current
-            if (j == null || j.phase == Phase.ENDED) {
+            if (!WalkEngine.serviceNeeded()) {
                 // Nothing to do; a running service will notice and stop.
                 WalkEngine.onChanged?.invoke()
                 return

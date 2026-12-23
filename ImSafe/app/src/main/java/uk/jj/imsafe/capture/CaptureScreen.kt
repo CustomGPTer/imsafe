@@ -75,6 +75,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import uk.jj.imsafe.ImSafeApp
 import uk.jj.imsafe.MainActivity
 import uk.jj.imsafe.data.LinkState
+import uk.jj.imsafe.sms.SmsOutlook
+import uk.jj.imsafe.sms.SmsSender
 import uk.jj.imsafe.data.OutgoingSms
 import uk.jj.imsafe.data.ShareKind
 import uk.jj.imsafe.data.SmsKind
@@ -253,9 +255,14 @@ private fun LocationChip(loc: LocState) {
         LocState.Looking -> Triple(Icons.Rounded.LocationOn, "Finding your location…", CamMuted)
         is LocState.Found -> {
             val acc = loc.fix.accuracyMetres?.roundToInt()
-            Triple(Icons.Rounded.LocationOn, if (acc != null) "Location found, within $acc m" else "Location found", Safety.colors.ok)
+            val old = (loc.fix.ageMillis() / 60_000L).toInt()
+            when {
+                old >= 2 -> Triple(Icons.Rounded.LocationOn, "Last known place, from $old min ago", Safety.colors.warn)
+                acc != null && acc > 100 -> Triple(Icons.Rounded.LocationOn, "Rough location, within $acc m", Safety.colors.warn)
+                else -> Triple(Icons.Rounded.LocationOn, if (acc != null) "Location found, within $acc m" else "Location found", Safety.colors.ok)
+            }
         }
-        LocState.NotFound -> Triple(Icons.Rounded.LocationOff, "No location yet - it will follow", Safety.colors.warn)
+        LocState.NotFound -> Triple(Icons.Rounded.LocationOff, "No location yet - ImSafe keeps looking", Safety.colors.warn)
         LocState.NoPermission -> Triple(Icons.Rounded.LocationOff, "Location isn't allowed", Safety.colors.alert)
     }
     Row(
@@ -319,7 +326,9 @@ private fun OutgoingSms.label(): Pair<String, Int> = when (state) {
     SmsState.SENDING -> "Sending…" to 1
     SmsState.SENT -> "Sent" to 2
     SmsState.DELIVERED -> "Delivered" to 2
-    SmsState.FAILED -> ((lastError ?: "Didn't go") + " - trying again") to 0
+    SmsState.FAILED -> if (SmsSender.outlook(this, System.currentTimeMillis()) == SmsOutlook.RETRYING) ((lastError ?: "Didn't go") + " - trying again") to 0
+        else ((lastError ?: "Didn't go") + " - stopped trying") to -1
+    SmsState.CANCELLED -> (lastError ?: "Not sent") to 0
     SmsState.NO_PERMISSION -> "Texts aren't allowed yet" to -1
     SmsState.TEST -> "Test mode - not really sent" to 2
 }
@@ -335,13 +344,22 @@ private fun SentView(shareId: String, kind: ShareKind, onClose: () -> Unit) {
     val blocked = main.any { it.state == SmsState.NO_PERMISSION }
     val trouble = main.any { it.state == SmsState.FAILED }
     val test = main.isNotEmpty() && main.all { it.state == SmsState.TEST }
+    val now = System.currentTimeMillis()
+    val failed = main.filter { it.state == SmsState.FAILED }
+    val gaveUp = trouble && failed.none { SmsSender.outlook(it, now) == SmsOutlook.RETRYING }
+    val noSignal = failed.any { it.lastError?.contains("signal", ignoreCase = true) == true }
+    val stopped = main.isNotEmpty() && main.all { it.state == SmsState.CANCELLED }
+    val located = share != null && uk.jj.imsafe.data.ShareStatus.locationReached(share, outbox.messages)
+    val old = share?.let { uk.jj.imsafe.data.ShareStatus.oldMinutes(it) }
 
     val (icon, title, tint) = when {
         main.isEmpty() -> Triple(null, "Getting ready…", CamText)
         test -> Triple(Icons.Rounded.CheckCircle, "Test mode: not sent", Safety.colors.warn)
         allGone -> Triple(Icons.Rounded.CheckCircle, "Sent to " + (if (main.size == 1) main[0].contactName.substringBefore(' ') else "${main.size} contacts"), Safety.colors.ok)
         blocked -> Triple(Icons.Rounded.ErrorOutline, "Texts aren't allowed", Safety.colors.alert)
-        trouble -> Triple(Icons.Rounded.Schedule, "Waiting for signal", Safety.colors.warn)
+        stopped -> Triple(Icons.Rounded.ErrorOutline, "Not sent", Safety.colors.warn)
+        gaveUp -> Triple(Icons.Rounded.ErrorOutline, "It didn't send", Safety.colors.alert)
+        trouble -> Triple(Icons.Rounded.Schedule, if (noSignal) "Waiting for signal" else "Not sent yet", Safety.colors.warn)
         else -> Triple(null, "Sending…", CamText)
     }
 
@@ -361,8 +379,14 @@ private fun SentView(shareId: String, kind: ShareKind, onClose: () -> Unit) {
             when {
                 test -> "This is what your contacts would get. Nothing was really sent, because test mode is on."
                 blocked -> "Your message is saved. Allow texts in ImSafe's settings and it will go straight away."
+                stopped -> "The people it was for no longer get these messages."
+                gaveUp -> "ImSafe has stopped trying. Try again from History, or let someone know another way."
                 trouble -> "ImSafe will keep trying by itself. You don't need to stay on this screen."
-                allGone -> "They have your location" + (if (kind == ShareKind.TAXI) " and know you're in a taxi." else ".")
+                allGone && located && old != null -> "They have the last place your phone knew, from $old min earlier."
+                allGone && located -> "They have your location" + (if (kind == ShareKind.TAXI) " and know you're in a taxi." else ".")
+                allGone && share?.latitude != null -> "Your location was found late, so it's going in a second text."
+                allGone && share?.locationSearchEnded == true -> "Your location couldn't be found, so they don't have it. Tell them where you are if you can."
+                allGone -> "They've had your message, but not your location yet. ImSafe is still looking."
                 else -> "This only takes a moment."
             },
             style = MaterialTheme.typography.bodyMedium, color = CamMuted, textAlign = TextAlign.Center,
@@ -381,25 +405,32 @@ private fun SentView(shareId: String, kind: ShareKind, onClose: () -> Unit) {
                 StatusLine(m.contactName, label, color)
             }
             share?.let { s ->
-                val located = s.latitude != null
+                val found = s.latitude != null
+                val within = s.accuracyMetres?.let { "Within ${it.roundToInt()} m" } ?: "Found"
                 StatusLine(
                     "Location",
-                    if (located) s.accuracyMetres?.let { "Within ${it.roundToInt()} m" } ?: "Sent" else "Still looking - it will follow",
-                    if (located) Safety.colors.ok else Safety.colors.warn,
+                    when {
+                        test && found -> within
+                        found && old != null -> "$within, $old min old"
+                        found && !located && !s.locationInText -> "$within, sending"
+                        found -> within
+                        s.locationSearchEnded -> "Not found"
+                        else -> "Still looking"
+                    },
+                    if (found && old == null && (located || test)) Safety.colors.ok else Safety.colors.warn,
                 )
                 if (kind == ShareKind.TAXI && ImSafeApp.graph.settings.value.plateReader && s.photoPath != null) {
                     StatusLine("Plate", s.plate ?: "Couldn't read it", if (s.plate != null) Safety.colors.ok else CamMuted)
                 }
                 if (s.linkState != LinkState.NOT_USED) {
-                    val (text, c) = when (s.linkState) {
-                        LinkState.WAITING -> "Waiting to upload" to CamMuted
-                        LinkState.UPLOADING -> "Uploading…" to CamMuted
-                        LinkState.SENT -> "Link sent" to Safety.colors.ok
-                        LinkState.NEEDS_SIGN_IN -> "Sign in to Google again" to Safety.colors.alert
-                        LinkState.FAILED -> (s.linkError ?: "Couldn't upload") to Safety.colors.alert
-                        LinkState.NOT_USED -> "" to CamMuted
+                    val (text, tone) = uk.jj.imsafe.data.ShareStatus.link(s, outbox.messages)
+                    val c = when (tone) {
+                        uk.jj.imsafe.data.Tone.GOOD -> Safety.colors.ok
+                        uk.jj.imsafe.data.Tone.WAITING -> CamMuted
+                        uk.jj.imsafe.data.Tone.WARN -> Safety.colors.warn
+                        uk.jj.imsafe.data.Tone.BAD -> Safety.colors.alert
                     }
-                    StatusLine("Photo", text, c, if (s.linkState == LinkState.SENT) Icons.Rounded.CloudDone else Icons.Rounded.CloudUpload)
+                    StatusLine("Photo", text, c, if (tone == uk.jj.imsafe.data.Tone.GOOD) Icons.Rounded.CloudDone else Icons.Rounded.CloudUpload)
                 }
             }
         }

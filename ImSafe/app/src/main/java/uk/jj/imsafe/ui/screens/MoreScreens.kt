@@ -115,7 +115,7 @@ fun PanicSettingsScreen(onBack: () -> Unit, onHelp: () -> Unit) {
             )
             Divider()
             SettingRow(
-                "Press power 5 times", "Press the side button 5 times quickly. Works with the phone locked.",
+                "Press power 5 times", "Press the side button 5 times quickly, so the screen goes on and off. Works with the phone locked. ImSafe counts the screen changing, not the button, so very fast presses can be missed.",
                 icon = Icons.Rounded.PowerSettingsNew,
                 checked = settings.powerTrigger,
                 onCheckedChange = { v -> repo.update { it.copy(powerTrigger = v) }; PanicService.sync(context) },
@@ -124,9 +124,10 @@ fun PanicSettingsScreen(onBack: () -> Unit, onHelp: () -> Unit) {
         if (settings.powerTrigger) {
             Spacer(Modifier.height(12.dp))
             Notice(
-                Icons.Rounded.WarningAmber, "Samsung and other phones",
-                "Some phones use 5 presses of the side button for their own Emergency SOS, which can ring 999. " +
-                    "If yours does, both will happen. That's fine, but you may prefer to use shake instead.",
+                Icons.Rounded.WarningAmber, "Try it on your phone first",
+                "Anything that turns the screen on or off 5 times in a few seconds can set this off. Some phones also use 5 presses for " +
+                    "their own Emergency SOS, which can ring 999, and ImSafe may then not hear the presses. Turn on Test mode and try it. " +
+                    "If it isn't reliable on your phone, use shake, or Hold for help on the Home screen.",
                 tint = Safety.colors.warn, background = Safety.colors.warnSoft,
             )
         }
@@ -302,7 +303,7 @@ fun TestModeScreen(onBack: () -> Unit) {
         }
         Spacer(Modifier.height(14.dp))
         Text(
-            "Invites to new contacts still go, because they're needed for a contact to accept. Test mode switches itself off after an hour so you can't forget it.",
+            "Invites to new contacts are real and still go, because they're needed for a contact to accept. Test mode switches itself off after an hour so you can't forget it, and any practice walk or alert ends with it. A walk or alert that was already running when you turn test mode on stays real.",
             style = MaterialTheme.typography.bodySmall, color = Safety.colors.muted,
         )
     }
@@ -387,6 +388,9 @@ fun ShiftScreen(onBack: () -> Unit) {
     val now = rememberNow()
     var ending by rememberSaveable { mutableStateOf(false) }
     var endedLooksNormal by rememberSaveable { mutableStateOf(false) }
+    val fall by uk.jj.imsafe.walk.JourneyService.fallWatch.collectAsStateWithLifecycle()
+    // A walk or an alert has to be ended with the PIN before a shift can start.
+    val other = state.current.visible()?.takeIf { it.kind != JourneyKind.LONE_WORK }
 
     androidx.compose.runtime.LaunchedEffect(j?.phase) {
         if (j?.phase == Phase.CHECKING || j?.phase == Phase.ALERTING) {
@@ -426,7 +430,15 @@ fun ShiftScreen(onBack: () -> Unit) {
                     )
                     Spacer(Modifier.height(12.dp))
                 }
-                PrimaryButton("Start shift", enabled = ready, onClick = {
+                if (other != null) {
+                    Notice(
+                        Icons.Rounded.WarningAmber, if (other.kind == JourneyKind.WALK) "A walk is already running" else "An alert is already running",
+                        "End it with your PIN before you start a shift.",
+                        tint = Safety.colors.warn, background = Safety.colors.warnSoft,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                }
+                PrimaryButton("Start shift", enabled = ready && other == null, onClick = {
                     endedLooksNormal = false
                     WalkEngine.startShift(context, graph.settings.value.loneIntervalMinutes, null)
                 })
@@ -461,9 +473,21 @@ fun ShiftScreen(onBack: () -> Unit) {
             Spacer(Modifier.height(4.dp))
             Text(
                 "Every ${intervalText(j.intervalMinutes)} · ${j.checkIns} check-in${if (j.checkIns == 1) "" else "s"} so far" +
-                    (if (settings.fallDetection) " · fall detection on" else ""),
+                    (if (!settings.fallDetection) "" else when (fall) {
+                        uk.jj.imsafe.walk.FallWatch.WATCHING -> " · fall detection on"
+                        uk.jj.imsafe.walk.FallWatch.PAUSED -> " · fall detection paused"
+                        uk.jj.imsafe.walk.FallWatch.OFF -> " · fall detection starting"
+                        uk.jj.imsafe.walk.FallWatch.UNAVAILABLE -> ""
+                    }),
                 style = MaterialTheme.typography.bodySmall, color = Safety.colors.muted, textAlign = TextAlign.Center,
             )
+            if (settings.fallDetection && fall == uk.jj.imsafe.walk.FallWatch.UNAVAILABLE) {
+                Spacer(Modifier.height(10.dp))
+                Notice(
+                    Icons.Rounded.WarningAmber, "Fall detection isn't working", "This phone's motion sensor isn't available, so a fall won't be noticed. Your check-ins still work.",
+                    tint = Safety.colors.warn, background = Safety.colors.warnSoft,
+                )
+            }
             Spacer(Modifier.height(20.dp))
             PrimaryButton(
                 "Check in now", icon = Icons.Rounded.CheckCircle, onClick = { WalkEngine.checkIn(context) },

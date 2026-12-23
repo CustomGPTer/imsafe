@@ -53,6 +53,7 @@ class Stage3Test {
         g.contacts.add("Sam Smith", "+447911123456")
         g.contacts.add("Mum", "+447911123457")
         g.journeys.current?.let { g.journeys.finish(it.id, EndReason.ENDED_BY_USER, t0) }
+        g.journeys.hidden?.let { g.journeys.finishHidden(it.id, t0) }
         g.outbox.all.forEach { m -> g.outbox.edit(m.id) { it.copy(shareId = "old") } }
     }
 
@@ -115,7 +116,7 @@ class Stage3Test {
         // Even if the user wanders off without choosing, no alert starts when the old check would have ended.
         WalkEngine.tick(app, t0 + 22 * 60_000L)
         assertEquals(Phase.WALKING, WalkEngine.current()!!.phase)
-        WalkEngine.extend(app, 15, now = t0 + 21 * 60_000L, fromNow = true)
+        WalkEngine.extend(app, 15, now = t0 + 21 * 60_000L)
         assertEquals(t0 + 36 * 60_000L, WalkEngine.current()!!.dueAt)
     }
 
@@ -149,7 +150,7 @@ class Stage3Test {
         assertTrue(texts(j.id, SmsKind.ALERT)[0].body.contains("missed a lone-working check-in"))
         // A shift never ends itself by "arriving", and never sends a battery text.
         WalkEngine.cancelAlert(app, t0 + 77 * 60_000L)
-        assertEquals("Alert, cancelled" to "All clear sent", walkHistoryLabel(g.journeys.flow.value.history.last()))
+        assertEquals("Alert, cancelled" to "Ended", walkHistoryLabel(g.journeys.flow.value.history.last()))
     }
 
     @Test fun fallStartsTheCheckWithItsOwnReason() {
@@ -167,12 +168,16 @@ class Stage3Test {
         val before = WalkEngine.current()!!
         assertEquals(WalkEngine.CheckOutcome.CHECKED_IN, WalkEngine.outcomeFor(before))
         WalkEngine.duress(app, t0 + 60 * 60_000L + 2_000)
-        val d = WalkEngine.current()!!
+        // The shift still shows, checked in as if the real PIN had been used.
+        assertEquals(before.id, WalkEngine.current()!!.id)
+        assertEquals(Phase.WALKING, WalkEngine.current()!!.phase)
+        val d = WalkEngine.hidden()!!
         assertEquals(Phase.DURESS, d.phase)
         assertEquals(Phase.CHECKING, d.duressDuring)
         assertEquals(2, texts(d.id, SmsKind.DURESS).size)
-        // Once it finishes, history shows an ordinary ended shift.
+        // Once it's ended, history shows an ordinary ended shift.
         WalkEngine.tick(app, t0 + 60 * 60_000L + 31 * 60_000L)
+        WalkEngine.endSafely(app, EndReason.ENDED_BY_USER, t0 + 95 * 60_000L)
         assertEquals("Lone-working shift" to "Ended", walkHistoryLabel(g.journeys.flow.value.history.last()))
     }
 
@@ -181,16 +186,17 @@ class Stage3Test {
         WalkEngine.duress(app, t0 + 30_000)
         WalkEngine.tick(app, t0 + 31 * 60_000L)
         val real = g.journeys.flow.value.history.last()
-        assertEquals("Alert, cancelled" to "All clear sent", walkHistoryLabel(real))
+        assertEquals("Alert, cancelled" to "Ended", walkHistoryLabel(real))
     }
 
     // ---------- Test mode ----------
 
     @Test fun testModeSendsNothingButInvites() {
         g.settings.update { it.copy(testModeUntil = System.currentTimeMillis() + 60_000) }
-        WalkEngine.startAlert(app, Reason.MANUAL, t0)
-        WalkEngine.onFix(app, Fix(53.48, -2.24, 9f, t0 + 1_000), 70, now = t0 + 1_000)
-        WalkEngine.tick(app, t0 + 2_000)
+        val t = System.currentTimeMillis()
+        WalkEngine.startAlert(app, Reason.MANUAL, t)
+        WalkEngine.onFix(app, Fix(53.48, -2.24, 9f, t + 1_000), 70, now = t + 1_000)
+        WalkEngine.tick(app, t + 2_000)
         val id = WalkEngine.current()!!.id
         val alerts = texts(id, SmsKind.ALERT)
         assertEquals(2, alerts.size)
@@ -303,6 +309,8 @@ class Stage3Test {
         assertEquals("Are you OK?", text(walk, R.id.w_title))
         assertEquals("Are you OK?", text(dash, R.id.w_status))
 
+        WalkEngine.passCheck(app)
+        WalkEngine.endSafely(app, EndReason.ENDED_BY_USER)
         WalkEngine.startShift(app, 30, null)
         Widgets.updateAll(app)
         assertEquals("Lone working", text(walk, R.id.w_title))

@@ -64,6 +64,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import uk.jj.imsafe.location.LocationAccess
+import uk.jj.imsafe.location.Locator
 import uk.jj.imsafe.sms.SmsSender
 import uk.jj.imsafe.system.Need
 import uk.jj.imsafe.system.Permissions
@@ -145,11 +147,13 @@ fun SpecialRow(special: uk.jj.imsafe.system.Special, modifier: Modifier = Modifi
 fun PermissionRow(need: Need, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val tick = rememberResumeTick()
-    val granted = remember(tick) { need.granted(context) }
     var justGranted by remember { mutableStateOf(false) }
+    val granted = remember(tick, justGranted) { need.granted(context) }
+    val access = remember(tick, justGranted) { if (need == Need.LOCATION) Locator.access(context) else null }
     var asked by rememberSaveable { mutableStateOf(false) }
     var showGuide by rememberSaveable { mutableStateOf(false) }
-    val isGranted = granted || justGranted
+    val isGranted = granted || (justGranted && need != Need.LOCATION)
+    val approximate = access == LocationAccess.APPROXIMATE
 
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
         val ok = result[need.permission] == true ||
@@ -169,8 +173,8 @@ fun PermissionRow(need: Need, modifier: Modifier = Modifier) {
     Row(modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp), verticalAlignment = Alignment.Top) {
         IconBadge(
             need.icon(),
-            tint = if (isGranted) Safety.colors.ok else MaterialTheme.colorScheme.onSurface,
-            background = if (isGranted) Safety.colors.okSoft else Safety.colors.cardRaised,
+            tint = if (isGranted) Safety.colors.ok else if (approximate) Safety.colors.warn else MaterialTheme.colorScheme.onSurface,
+            background = if (isGranted) Safety.colors.okSoft else if (approximate) Safety.colors.warnSoft else Safety.colors.cardRaised,
             size = 40.dp,
         )
         Spacer(Modifier.width(14.dp))
@@ -192,8 +196,17 @@ fun PermissionRow(need: Need, modifier: Modifier = Modifier) {
                     Text("Allowed", style = MaterialTheme.typography.labelLarge, color = Safety.colors.ok)
                 }
             } else {
+                if (approximate) {
+                    Text("Approximate only", style = MaterialTheme.typography.labelLarge, color = Safety.colors.warn)
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        "Your messages can only say roughly where you are, and a walk can't end by itself when you arrive.",
+                        style = MaterialTheme.typography.bodySmall, color = Safety.colors.muted,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    SmallButton("Allow") {
+                    SmallButton(if (approximate) "Allow precise" else "Allow") {
                         val perms = if (need == Need.LOCATION)
                             arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
                         else arrayOf(need.permission)

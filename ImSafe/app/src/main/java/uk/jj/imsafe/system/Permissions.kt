@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import uk.jj.imsafe.location.Locator
 
 enum class Need(
     val permission: String,
@@ -76,7 +77,10 @@ object Permissions {
         Uri.fromParts("package", context.packageName, null),
     ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
-    fun allRequiredGranted(context: Context) = Need.entries.filter { it.required }.all { it.granted(context) }
+    fun allRequiredGranted(context: Context) = missingRequired(context).isEmpty()
 
-    fun missingRequired(context: Context) = Need.entries.filter { it.required && !it.granted(context) }
+    /** Required permissions that are off. Approximate location is allowed, just limited, so it isn't missing. */
+    fun missingRequired(context: Context) = Need.entries.filter {
+        it.required && !(if (it == Need.LOCATION) Locator.hasPermission(context) else it.granted(context))
+    }
 }

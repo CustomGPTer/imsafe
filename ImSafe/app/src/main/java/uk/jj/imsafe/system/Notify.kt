@@ -54,6 +54,13 @@ object Notify {
         "contacts",
     )
 
+    fun contactUnclear(context: Context, contactId: String, name: String) = post(
+        context, ID_CONTACT_BASE + (contactId.hashCode() and 0xfff), ImSafeApp.CH_CONTACTS,
+        "$name replied, but not a clear yes or no",
+        "Check their message. If they're happy to be your contact, tap \"They've agreed\" in Contacts. They still get your messages meanwhile.",
+        "contacts",
+    )
+
     fun driveNeedsSignIn(context: Context) = post(
         context, ID_DRIVE, ImSafeApp.CH_PROBLEMS,
         "Photo links paused",

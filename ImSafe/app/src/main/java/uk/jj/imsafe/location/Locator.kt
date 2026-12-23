@@ -26,11 +26,19 @@ data class Fix(
     fun ageMillis(now: Long = System.currentTimeMillis()) = (now - time).coerceAtLeast(0)
 }
 
+/** How much of the phone's location ImSafe is allowed to use. The same answer everywhere in the app. */
+enum class LocationAccess { PRECISE, APPROXIMATE, DENIED }
+
 object Locator {
-    fun hasPermission(context: Context) = Need.LOCATION.granted(context) ||
+    fun access(context: Context): LocationAccess = when {
+        Need.LOCATION.granted(context) -> LocationAccess.PRECISE
         androidx.core.content.ContextCompat.checkSelfPermission(
             context, android.Manifest.permission.ACCESS_COARSE_LOCATION,
-        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED -> LocationAccess.APPROXIMATE
+        else -> LocationAccess.DENIED
+    }
+
+    fun hasPermission(context: Context) = access(context) != LocationAccess.DENIED
 
     fun locationSwitchedOn(context: Context): Boolean {
         val lm = context.getSystemService(LocationManager::class.java) ?: return false

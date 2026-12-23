@@ -36,6 +36,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uk.jj.imsafe.ui.theme.Safety
 
 /** Dots that show how many digits are in, with a shake when [errorKey] changes. */
@@ -111,12 +114,13 @@ private fun Key(onClick: () -> Unit, label: String, content: @Composable () -> U
 }
 
 /**
- * Enter a new PIN twice. Calls [onSet] with the confirmed PIN.
- * [title] and [subtitle] change between the two entries.
+ * Enter a new PIN twice, then [save] it. [save] runs off the main thread and gives a reason if the
+ * PIN can't be used, which is shown before starting again. [onSaved] is called once it's stored.
  */
 @Composable
-fun NewPinEntry(onSet: (String) -> Unit, modifier: Modifier = Modifier) {
+fun NewPinEntry(save: (String) -> String?, onSaved: () -> Unit, modifier: Modifier = Modifier) {
     val state = remember { NewPinState() }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     Column(modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
             if (state.confirming.value) "Enter it again" else "Choose a PIN",
@@ -133,10 +137,10 @@ fun NewPinEntry(onSet: (String) -> Unit, modifier: Modifier = Modifier) {
         Spacer(Modifier.height(28.dp))
         PinPad(
             onDigit = { d ->
-                if (state.entry.value.length < 8) state.entry.value += d
+                if (state.entry.value.length < 8 && !state.saving.value) state.entry.value += d
                 state.message.value = null
             },
-            onBackspace = { state.entry.value = state.entry.value.dropLast(1) },
+            onBackspace = { if (!state.saving.value) state.entry.value = state.entry.value.dropLast(1) },
         )
         Spacer(Modifier.height(18.dp))
         val canGo = state.entry.value.length >= 4
@@ -149,15 +153,16 @@ fun NewPinEntry(onSet: (String) -> Unit, modifier: Modifier = Modifier) {
                     state.entry.value = ""
                     state.confirming.value = true
                 } else if (state.entry.value == state.first.value) {
-                    onSet(state.entry.value)
-                } else {
-                    state.errors.intValue++
-                    state.message.value = "Those didn't match. Start again."
-                    state.entry.value = ""
-                    state.first.value = ""
-                    state.confirming.value = false
-                }
+                    val pin = state.entry.value
+                    state.saving.value = true
+                    scope.launch {
+                        val problem = withContext(Dispatchers.Default) { save(pin) }
+                        state.saving.value = false
+                        if (problem == null) onSaved() else state.restart(problem)
+                    }
+                } else state.restart("Those didn't match. Start again.")
             },
+            busy = state.saving.value,
             modifier = Modifier.widthIn(max = 340.dp),
         )
     }
@@ -169,5 +174,14 @@ private class NewPinState {
     val confirming = androidx.compose.runtime.mutableStateOf(false)
     val message = androidx.compose.runtime.mutableStateOf<String?>(null)
     val errors = androidx.compose.runtime.mutableIntStateOf(0)
+    val saving = androidx.compose.runtime.mutableStateOf(false)
+
+    fun restart(why: String) {
+        errors.intValue++
+        message.value = why
+        entry.value = ""
+        first.value = ""
+        confirming.value = false
+    }
 }
 

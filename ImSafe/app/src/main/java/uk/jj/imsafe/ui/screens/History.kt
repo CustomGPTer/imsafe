@@ -50,6 +50,7 @@ import uk.jj.imsafe.data.ShareKind
 import uk.jj.imsafe.data.SmsKind
 import uk.jj.imsafe.data.SmsState
 import uk.jj.imsafe.data.Templates
+import uk.jj.imsafe.data.reachable
 import uk.jj.imsafe.drive.DriveUploadWorker
 import uk.jj.imsafe.sms.SmsSender
 import uk.jj.imsafe.ui.components.Divider
@@ -69,8 +70,9 @@ fun HistoryScreen(onBack: () -> Unit, onOpen: (String) -> Unit) {
     val invites = outbox.messages.filter { it.kind == SmsKind.INVITE }.sortedByDescending { it.createdAt }
     val journeys by ImSafeApp.graph.journeys.flow.collectAsStateWithLifecycle()
     // A danger-PIN alert is still quietly running, but it must already look finished here.
-    val hidden = journeys.current?.takeIf { it.phase == uk.jj.imsafe.data.Phase.DURESS }?.copy(endReason = uk.jj.imsafe.data.EndReason.DURESS)
-    val walks = (journeys.history + listOfNotNull(hidden)).sortedByDescending { it.startedAt }
+    val hidden = journeys.hidden?.copy(endReason = uk.jj.imsafe.data.EndReason.DURESS)
+    // One that still shows as an ordinary walk is listed as that walk, not twice.
+    val walks = (journeys.history + listOfNotNull(hidden)).filterNot { it.shadow }.sortedByDescending { it.startedAt }
     Scaffold(topBar = { TopBar("History", onBack) }, containerColor = MaterialTheme.colorScheme.background) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
             val list = shares.shares.sortedByDescending { it.createdAt }
@@ -140,9 +142,9 @@ fun walkHistoryLabel(w: uk.jj.imsafe.data.Journey): Pair<String, String> {
         w.destination != null -> "Walk to ${w.destination.name}"
         else -> "Timer walk"
     }
-    val status = when (reason) {
+    val status = if (w.test) "Practice" else when (reason) {
         uk.jj.imsafe.data.EndReason.ARRIVED -> "Arrived"
-        uk.jj.imsafe.data.EndReason.ALERT_CANCELLED -> "All clear sent"
+        uk.jj.imsafe.data.EndReason.ALERT_CANCELLED -> "Ended"
         else -> "Ended"
     }
     return title to status
@@ -153,25 +155,30 @@ fun smsStateText(m: OutgoingSms): String = when (m.state) {
     SmsState.SENDING -> "Sending"
     SmsState.SENT -> "Sent"
     SmsState.DELIVERED -> "Delivered"
-    SmsState.FAILED -> if (System.currentTimeMillis() - m.createdAt < SmsSender.GIVE_UP_AFTER_MS && m.attempts < SmsSender.MAX_ATTEMPTS)
-        "Trying again" else "Didn't send"
+    SmsState.FAILED -> if (SmsSender.outlook(m, System.currentTimeMillis()) == uk.jj.imsafe.sms.SmsOutlook.RETRYING) "Trying again" else "Didn't send"
     SmsState.NO_PERMISSION -> "Texts not allowed"
     SmsState.TEST -> "Test - not sent"
+    SmsState.CANCELLED -> "Not sent"
 }
 
 @Composable
 private fun MessageLine(m: OutgoingSms, title: String, subtitle: String) {
     val color = when (m.state) {
         SmsState.SENT, SmsState.DELIVERED -> Safety.colors.ok
-        SmsState.FAILED, SmsState.NO_PERMISSION -> Safety.colors.warn
+        SmsState.FAILED, SmsState.NO_PERMISSION, SmsState.CANCELLED -> Safety.colors.warn
         else -> Safety.colors.muted
     }
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.titleSmall)
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = Safety.colors.muted)
-            m.lastError?.takeIf { m.state == SmsState.FAILED }?.let {
+            m.lastError?.takeIf { m.state == SmsState.FAILED || m.state == SmsState.CANCELLED }?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = Safety.colors.warn)
+            }
+            if (SmsSender.canTryAgain(m, System.currentTimeMillis())) {
+                val context = LocalContext.current
+                Spacer(Modifier.height(6.dp))
+                uk.jj.imsafe.ui.components.SmallButton("Try again", outlined = true) { SmsSender.tryAgain(context, m.id) }
             }
         }
         Spacer(Modifier.width(10.dp))
@@ -201,6 +208,7 @@ fun ShareDetailScreen(id: String, onBack: () -> Unit) {
     val outbox by ImSafeApp.graph.outbox.flow.collectAsStateWithLifecycle()
     val s = shares.shares.firstOrNull { it.id == id }
     var thumb by remember { mutableStateOf<ImageBitmap?>(null) }
+    var confirmSend by remember { mutableStateOf(false) }
     LaunchedEffect(s?.photoPath) {
         thumb = s?.photoPath?.let { path -> withContext(Dispatchers.IO) { loadThumb(File(path)) } }
     }
@@ -248,14 +256,7 @@ fun ShareDetailScreen(id: String, onBack: () -> Unit) {
                         Column(Modifier.weight(1f)) {
                             Text("Photo link", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                when (s.linkState) {
-                                    LinkState.SENT -> "Uploaded and sent"
-                                    LinkState.WAITING -> s.linkError ?: "Waiting for a connection"
-                                    LinkState.UPLOADING -> "Uploading"
-                                    LinkState.NEEDS_SIGN_IN -> "Sign in to Google Drive again"
-                                    LinkState.FAILED -> s.linkError ?: "Couldn't upload"
-                                    LinkState.NOT_USED -> ""
-                                },
+                                uk.jj.imsafe.data.ShareStatus.link(s, outbox.messages).first,
                                 style = MaterialTheme.typography.bodySmall, color = Safety.colors.muted,
                             )
                         }
@@ -272,11 +273,16 @@ fun ShareDetailScreen(id: String, onBack: () -> Unit) {
                 Spacer(Modifier.height(8.dp))
                 SecondaryButton("Open the photo link", icon = Icons.AutoMirrored.Rounded.OpenInNew, onClick = { openUrl(context, link) })
             }
-            if (s.linkState == LinkState.FAILED && s.photoPath != null && File(s.photoPath).exists()) {
+            val settings by ImSafeApp.graph.settings.flow.collectAsStateWithLifecycle()
+            if ((s.linkState == LinkState.FAILED || s.linkState == LinkState.CANCELLED) && s.photoPath != null && File(s.photoPath).exists()) {
                 Spacer(Modifier.height(8.dp))
-                SecondaryButton("Try the upload again", icon = Icons.Rounded.Refresh, onClick = {
-                    ImSafeApp.graph.shares.edit(s.id) { it.copy(linkState = LinkState.WAITING, linkError = null) }
-                    DriveUploadWorker.enqueue(context, s.id)
+                val fresh = DriveUploadWorker.needsFreshSend(s)
+                if (!settings.driveConnected || !settings.drivePhotoLinks) Text(
+                    "To send this photo, connect Google Drive and switch on photo links in Settings.",
+                    style = MaterialTheme.typography.bodySmall, color = Safety.colors.muted, modifier = Modifier.padding(horizontal = 4.dp),
+                )
+                else SecondaryButton(if (fresh) "Send this photo again" else "Try the upload again", icon = Icons.Rounded.Refresh, onClick = {
+                    if (fresh) confirmSend = true else DriveUploadWorker.sendAgain(context, s.id, fresh = false)
                 })
             }
             SectionTitle("Texts")
@@ -290,6 +296,26 @@ fun ShareDetailScreen(id: String, onBack: () -> Unit) {
             }
             Spacer(Modifier.height(28.dp))
         }
+    }
+    if (confirmSend && s != null) {
+        val names = ImSafeApp.graph.contacts.all.reachable().filter { it.getsPhotoAndTaxi }.map { it.firstName }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirmSend = false },
+            title = { Text("Send this photo again?") },
+            text = {
+                Text(
+                    if (names.isEmpty()) "None of your contacts get photos at the moment."
+                    else "It was taken ${whenText(s.createdAt)}. It will be uploaded to your Drive and a link texted to ${names.joinToString(", ")}.",
+                )
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(enabled = names.isNotEmpty(), onClick = {
+                    confirmSend = false; DriveUploadWorker.sendAgain(context, s.id, fresh = true)
+                }) { Text("Send") }
+            },
+            dismissButton = { androidx.compose.material3.TextButton(onClick = { confirmSend = false }) { Text("Cancel") } },
+            containerColor = Safety.colors.card,
+        )
     }
 }
 

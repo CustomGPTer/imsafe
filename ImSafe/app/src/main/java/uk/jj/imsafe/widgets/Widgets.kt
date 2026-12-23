@@ -49,8 +49,8 @@ object Widgets {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    private fun broadcast(context: Context, code: Int, action: String) = PendingIntent.getBroadcast(
-        context, code, Intent(context, WalkActionReceiver::class.java).setAction(action),
+    private fun broadcast(context: Context, code: Int, action: String, journeyId: String? = null) = PendingIntent.getBroadcast(
+        context, code, WalkActionReceiver.intent(context, action, journeyId),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
@@ -108,10 +108,10 @@ object Widgets {
             v.setViewVisibility(R.id.w_sub, View.VISIBLE)
             if (j.kind == JourneyKind.WALK) {
                 v.setTextViewText(R.id.w_add, context.getString(R.string.widget_add_ten))
-                v.setOnClickPendingIntent(R.id.w_add, broadcast(context, 6202, WalkActionReceiver.ACTION_ADD_TEN))
+                v.setOnClickPendingIntent(R.id.w_add, broadcast(context, 6202, WalkActionReceiver.ACTION_ADD_TEN, j.id))
             } else {
                 v.setTextViewText(R.id.w_add, "Check in")
-                v.setOnClickPendingIntent(R.id.w_add, broadcast(context, 6203, WalkActionReceiver.ACTION_CHECK_IN))
+                v.setOnClickPendingIntent(R.id.w_add, broadcast(context, 6203, WalkActionReceiver.ACTION_CHECK_IN, j.id))
             }
             v.setViewVisibility(R.id.w_add, View.VISIBLE)
         }
@@ -121,7 +121,7 @@ object Widgets {
 
     private fun title(j: Journey) = when {
         j.phase == Phase.CHECKING -> "Are you OK?"
-        j.phase == Phase.ALERTING -> "Alert sent"
+        j.phase == Phase.ALERTING -> if (j.alertExpiredAt != null) "Alert stopped" else "Alert on"
         j.kind == JourneyKind.LONE_WORK -> "Lone working"
         else -> j.destination?.let { "To ${it.name}" } ?: "Timer walk"
     }

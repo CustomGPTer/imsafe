@@ -186,6 +186,10 @@ fun WalkSetupScreen(
     val smsOk = remember(tick) { Need.SEND_SMS.granted(context) }
     val callsOk = remember(tick) { Need.CALLS.granted(context) }
     val batteryOk = remember(tick) { Special.BATTERY.ok(context) }
+    val soundOk = remember(tick, settings) {
+        settings.checkAlarm != uk.jj.imsafe.data.CheckAlarm.SOUND_AND_VIBRATE || uk.jj.imsafe.system.AlarmVolume.percent(context) > 0
+    }
+    val precise = remember(tick) { Locator.access(context) != uk.jj.imsafe.location.LocationAccess.APPROXIMATE }
     val pinSet = graph.pin.isSet
     val alreadyThere = !timerOnly && straight != null && straight < 80.0
 
@@ -281,7 +285,7 @@ fun WalkSetupScreen(
                         checked = tell, onCheckedChange = { tell = it },
                     )
                 }
-                if (recipients.isEmpty() || !pinSet || !smsOk || !callsOk || !batteryOk) {
+                if (recipients.isEmpty() || !pinSet || !smsOk || !callsOk || !batteryOk || !soundOk || !precise) {
                     SectionTitle("Before you go")
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (recipients.isEmpty()) Notice(
@@ -300,6 +304,14 @@ fun WalkSetupScreen(
                             Icons.Rounded.WarningAmber, "Calls aren't allowed", "Contacts will be texted but not rung.",
                             tint = Safety.colors.warn, background = Safety.colors.warnSoft, action = "Fix this", onAction = { onNavigate("permissions") },
                         )
+                        if (!soundOk) Notice(
+                            Icons.Rounded.WarningAmber, "Your alarm volume is off", "\"Are you OK?\" will only vibrate. Turn the alarm volume up to hear it.",
+                            tint = Safety.colors.warn, background = Safety.colors.warnSoft, action = "Volume", onAction = { uk.jj.imsafe.system.AlarmVolume.open(context) },
+                        )
+                        if (!precise) Notice(
+                            Icons.Rounded.WarningAmber, "Only approximate location is allowed", "The walk can't end by itself when you arrive, so end it with your PIN.",
+                            tint = Safety.colors.warn, background = Safety.colors.warnSoft, action = "Fix this", onAction = { onNavigate("permissions") },
+                        )
                         if (!batteryOk) Notice(
                             Icons.Rounded.WarningAmber, "Battery saver may stop the timer", "Let ImSafe run in the background so the walk keeps going.",
                             tint = Safety.colors.warn, background = Safety.colors.warnSoft, action = "Allow", onAction = { Special.BATTERY.open(context) },
@@ -309,9 +321,21 @@ fun WalkSetupScreen(
                 Spacer(Modifier.height(20.dp))
             }
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 12.dp).navigationBarsPadding()) {
+                val running by graph.journeys.flow.collectAsStateWithLifecycle()
+                val busy = running.current.visible()
+                if (busy != null) {
+                    Notice(
+                        Icons.Rounded.WarningAmber,
+                        if (busy.kind == uk.jj.imsafe.data.JourneyKind.LONE_WORK) "A shift is already running" else "A walk is already running",
+                        "End it with your PIN before you start another.",
+                        tint = Safety.colors.warn, background = Safety.colors.warnSoft, action = "Open it",
+                        onAction = { onNavigate(if (busy.kind == uk.jj.imsafe.data.JourneyKind.LONE_WORK) "shift" else "walk") },
+                    )
+                    Spacer(Modifier.height(10.dp))
+                }
                 PrimaryButton(
                     "Start walk", icon = Icons.AutoMirrored.Rounded.DirectionsWalk,
-                    enabled = total != null && recipients.isNotEmpty() && pinSet && !alreadyThere,
+                    enabled = total != null && recipients.isNotEmpty() && pinSet && !alreadyThere && busy == null,
                     onClick = {
                         WalkEngine.start(context, if (timerOnly) null else dest, total ?: return@PrimaryButton, tell, fix)
                         onStarted()
@@ -351,7 +375,6 @@ fun WalkScreen(onBack: () -> Unit, onNewWalk: () -> Unit) {
     val j = state.current.visible()
     val now = rememberNow()
     var ending by rememberSaveable { mutableStateOf(false) }
-    var hold by rememberSaveable { mutableStateOf(false) }
     var endedLooksNormal by rememberSaveable { mutableStateOf(false) }
 
     // A check or alert always gets its own full screen.
@@ -361,8 +384,8 @@ fun WalkScreen(onBack: () -> Unit, onNewWalk: () -> Unit) {
         }
     }
 
-    if (hold && j != null && j.phase == Phase.WALKING) {
-        HoldMode(onExit = { hold = false })
+    if (j != null && j.holdMode && j.phase == Phase.WALKING) {
+        HoldMode(j)
         return
     }
 
@@ -423,6 +446,14 @@ fun WalkScreen(onBack: () -> Unit, onNewWalk: () -> Unit) {
                 } + (fix?.let { " · location ${((now - it.time) / 1000).coerceAtLeast(0)} s ago" } ?: ""),
                 style = MaterialTheme.typography.bodySmall, color = Safety.colors.muted, textAlign = TextAlign.Center,
             )
+            val lost = fix != null && now - fix.time > 2 * 60_000L
+            if (lost) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Location lost for ${(now - fix!!.time) / 60_000L} min. The timer still runs, but the walk can't end by itself until it's back.",
+                    style = MaterialTheme.typography.bodySmall, color = Safety.colors.warn, textAlign = TextAlign.Center,
+                )
+            }
             if (j.toldContacts) {
                 Spacer(Modifier.height(4.dp))
                 Text("Your contacts know you've set off.", style = MaterialTheme.typography.bodySmall, color = Safety.colors.muted)
@@ -439,7 +470,7 @@ fun WalkScreen(onBack: () -> Unit, onNewWalk: () -> Unit) {
                 color = Safety.colors.ok, contentColor = Safety.colors.onOk,
             )
             Spacer(Modifier.height(10.dp))
-            SecondaryButton("Hold mode", icon = Icons.Rounded.PanTool, onClick = { hold = true })
+            SecondaryButton("Hold mode", icon = Icons.Rounded.PanTool, onClick = { WalkEngine.setHoldMode(context, true) })
             Spacer(Modifier.height(6.dp))
             Text(
                 "For dark stretches: keep your thumb on the screen. Let go and don't enter your PIN within 10 seconds, and your contacts are alerted.",
@@ -477,11 +508,10 @@ fun WalkScreen(onBack: () -> Unit, onNewWalk: () -> Unit) {
 
 /** Keep a thumb on the screen; letting go starts a 10 second countdown. */
 @Composable
-private fun HoldMode(onExit: () -> Unit) {
+private fun HoldMode(j: Journey) {
     val context = LocalContext.current
     val view = LocalView.current
     var holding by remember { mutableStateOf(false) }
-    var releasedAt by remember { mutableStateOf<Long?>(null) }
     var exitPin by remember { mutableStateOf(false) }
     val now = rememberNow()
 
@@ -491,14 +521,10 @@ private fun HoldMode(onExit: () -> Unit) {
     }
     BackHandler { if (!holding) exitPin = true }
 
-    val released = releasedAt
-    val left = if (released != null) (10 - (now - released) / 1000).toInt() else 10
-    LaunchedEffect(released, left) {
-        if (released != null && left <= 0) {
-            WalkEngine.startAlert(context, Reason.HOLD_RELEASED)
-            onExit()
-        }
-    }
+    // The countdown belongs to the walk, not to this screen: the service raises the alert when it
+    // ends, whether or not this screen is still here.
+    val released = j.holdEndsAt
+    val left = if (released != null) kotlin.math.ceil((released - now) / 1000.0).toInt().coerceIn(0, WalkEngine.HOLD_SECONDS) else WalkEngine.HOLD_SECONDS
 
     Box(
         Modifier.fillMaxSize().background(if (released != null) Color(0xFF2A0A0C) else MaterialTheme.colorScheme.background)
@@ -519,10 +545,11 @@ private fun HoldMode(onExit: () -> Unit) {
                     if (released != null) "To show you're OK" else "Enter your PIN to stop holding",
                     textColor = if (released != null) Color.White else MaterialTheme.colorScheme.onSurface,
                     onResult = { r ->
-                        when (r) {
-                            PinResult.OK -> { releasedAt = null; if (exitPin) { exitPin = false; onExit() } }
-                            PinResult.DURESS -> { WalkEngine.duress(context); onExit() }
-                            PinResult.WRONG -> Unit
+                        if (r != PinResult.WRONG) {
+                            // Same steps for both PINs. The danger PIN also sends the hidden alert.
+                            if (r == PinResult.DURESS) WalkEngine.duress(context, ending = false)
+                            WalkEngine.holdAnswered(context, leave = exitPin)
+                            exitPin = false
                         }
                     },
                 )
@@ -548,9 +575,13 @@ private fun HoldMode(onExit: () -> Unit) {
                         awaitEachGesture {
                             awaitFirstDown(requireUnconsumed = false)
                             holding = true
-                            waitForUpOrCancellation()
-                            holding = false
-                            releasedAt = System.currentTimeMillis()
+                            try {
+                                waitForUpOrCancellation()
+                            } finally {
+                                // Also runs if the screen is taken away with a thumb still on it.
+                                holding = false
+                                WalkEngine.holdReleased(context)
+                            }
                         }
                     },
                 contentAlignment = Alignment.Center,

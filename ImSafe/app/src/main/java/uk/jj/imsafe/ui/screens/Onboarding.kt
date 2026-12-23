@@ -125,10 +125,7 @@ fun OnboardingScreen(inviteId: String?, onInviteShown: () -> Unit, onAddContact:
                 Step.WELCOME -> Welcome { go(Step.SAFETY) }
                 Step.SAFETY -> SafetyStep { graph.settings.update { it.copy(safetyAcknowledged = true) }; go(Step.NAME) }
                 Step.NAME -> NameStep { name -> graph.settings.update { it.copy(userName = name) }; go(Step.PIN) }
-                Step.PIN -> PinStep(alreadySet = graph.pin.isSet) { pin ->
-                    if (pin != null) graph.pin.set(pin)
-                    go(Step.PERMISSIONS)
-                }
+                Step.PIN -> PinStep(alreadySet = graph.pin.isSet) { go(Step.PERMISSIONS) }
                 Step.PERMISSIONS -> PermissionsStep { go(Step.CONTACTS) }
                 Step.CONTACTS -> ContactsStep(onAddContact = onAddContact, onInvite = { inviting = it }) { go(Step.DRIVE) }
                 Step.DRIVE -> DriveStep { go(Step.DONE) }
@@ -270,12 +267,12 @@ private fun NameStep(onNext: (String) -> Unit) {
 }
 
 @Composable
-private fun PinStep(alreadySet: Boolean, onDone: (String?) -> Unit) {
+private fun PinStep(alreadySet: Boolean, onDone: () -> Unit) {
     var change by rememberSaveable { mutableStateOf(!alreadySet) }
     if (!change) {
         StepPage(
             "Your PIN is set", "You chose a PIN earlier. Keep it, or choose a new one.",
-            primary = "Keep my PIN", onPrimary = { onDone(null) },
+            primary = "Keep my PIN", onPrimary = onDone,
             secondary = "Choose a new PIN", onSecondary = { change = true },
         )
         return
@@ -290,7 +287,7 @@ private fun PinStep(alreadySet: Boolean, onDone: (String?) -> Unit) {
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(18.dp))
-        NewPinEntry(onSet = { onDone(it) })
+        NewPinEntry(save = { if (ImSafeApp.graph.setPin(it)) null else PIN_TAKEN }, onSaved = onDone)
         Spacer(Modifier.height(18.dp))
     }
 }
@@ -299,7 +296,7 @@ private fun PinStep(alreadySet: Boolean, onDone: (String?) -> Unit) {
 private fun PermissionsStep(onNext: () -> Unit) {
     val context = LocalContext.current
     val tick = uk.jj.imsafe.ui.components.rememberResumeTick()
-    val missing = androidx.compose.runtime.remember(tick) { Need.entries.filter { it.required && !it.granted(context) } }
+    val missing = androidx.compose.runtime.remember(tick) { uk.jj.imsafe.system.Permissions.missingRequired(context) }
     StepPage(
         "A few permissions",
         "Each one has a plain reason. ImSafe only uses them when you send something.",

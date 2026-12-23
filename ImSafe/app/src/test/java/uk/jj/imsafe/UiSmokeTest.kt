@@ -68,6 +68,9 @@ class UiSmokeTest {
         graph.settings.update { uk.jj.imsafe.data.Settings() }
     }
 
+    /** PINs are checked away from the screen's own thread, so give the answer a moment to arrive. */
+    private fun waitFor(text: String) = compose.waitUntil(10_000) { compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
+
     private fun show(dark: Boolean = true, content: @androidx.compose.runtime.Composable () -> Unit) {
         compose.setContent { ImSafeTheme(if (dark) ThemeChoice.DARK else ThemeChoice.LIGHT) { content() } }
         compose.waitForIdle()
@@ -91,6 +94,7 @@ class UiSmokeTest {
         compose.onNodeWithText("Enter it again").assertIsDisplayed()
         listOf("1", "2", "3", "4").forEach { compose.onNodeWithText(it).performClick() }
         compose.onNodeWithText("Confirm PIN").performClick()
+        waitFor("A few permissions")
         compose.onNodeWithText("A few permissions").assertIsDisplayed()
         compose.onNodeWithText("Carry on for now").performClick()
         compose.onNodeWithText("Who should know?").assertIsDisplayed()
@@ -236,9 +240,11 @@ class UiSmokeTest {
         compose.onNodeWithText("Enter your current PIN").assertIsDisplayed()
         listOf("1", "1", "1", "1").forEach { compose.onNodeWithText(it).performClick() }
         compose.onNodeWithText("Check").performClick()
+        waitFor("That's not right. Try again.")
         compose.onNodeWithText("That's not right. Try again.").assertIsDisplayed()
         listOf("2", "4", "6", "8").forEach { compose.onNodeWithText(it).performClick() }
         compose.onNodeWithText("Check").performClick()
+        waitFor("Choose a PIN")
         compose.onNodeWithText("Choose a PIN").assertIsDisplayed()
     }
 

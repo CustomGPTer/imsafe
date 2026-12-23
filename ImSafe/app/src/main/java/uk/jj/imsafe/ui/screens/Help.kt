@@ -104,7 +104,7 @@ object HelpTopics {
         listOf(
             "Add someone" to "Pick them from your phone's contacts or type their number.",
             "Send the invite" to "You see the invite text first and send it when you're ready. It explains what ImSafe is and asks them to reply YES.",
-            "They accept" to "When they reply YES, ImSafe marks them as accepted by itself. If they tell you in person instead, tap \"They've agreed\".",
+            "They accept" to "When they reply YES within two weeks, ImSafe marks them as accepted by itself. If they say it another way, or in person, tap \"They've agreed\".",
         ),
         "Until someone accepts they still get your messages, so nobody is left out by mistake.",
     )
@@ -125,7 +125,7 @@ object HelpTopics {
         Icons.Rounded.Sms,
         listOf(
             "Normal texts" to "Messages are ordinary texts from your phone number, charged at your normal rate. Most UK plans include unlimited texts.",
-            "No signal" to "If a text can't go, ImSafe keeps it and tries again by itself for up to a day.",
+            "No signal" to "If a text can't go, ImSafe keeps it and tries again by itself, up to 10 times in a day. Alerts you've cancelled are never sent late.",
             "Delivered" to "You'll see Sent, then Delivered once your contact's phone has it.",
         ),
     )
@@ -158,7 +158,7 @@ object HelpTopics {
         Icons.AutoMirrored.Rounded.DirectionsWalk,
         listOf(
             "Choose where you're going" to "Pick a saved place, search a postcode or tap the map. ImSafe works out the walking time and adds extra for stops. Or choose Just a timer.",
-            "Walk" to "ImSafe keeps finding your location with the screen off. When you get within about 50 m, the walk ends by itself. You can add time whenever you like.",
+            "Walk" to "ImSafe keeps finding your location with the screen off. When two good locations in a row are within about 50 m of where you're going, the walk ends by itself. If the location is too rough to be sure, end it with your PIN. You can add time whenever you like.",
             "If you don't arrive" to "Your phone asks \"Are you OK?\" with an alarm. Enter your PIN to say you're fine.",
             "If you don't answer" to "Your contacts are texted your location and rung one after another, with the speaker on so they can hear. They get a new location every few minutes until you cancel with your PIN.",
         ),
@@ -169,8 +169,8 @@ object HelpTopics {
         "A second PIN for when someone makes you cancel.",
         Icons.Rounded.Lock,
         listOf(
-            "What it does" to "Entering your danger PIN anywhere ImSafe asks for your PIN looks exactly like a normal cancel. Behind the scenes your contacts get a hidden alert with your location.",
-            "What happens next" to "They get your location every few minutes for half an hour. Their phones aren't rung and your phone makes no sound.",
+            "What it does" to "Entering your danger PIN during a walk, shift or alert looks exactly like entering your normal PIN. Behind the scenes your contacts get a hidden alert with your location.",
+            "What happens next" to "They get your location every few minutes for half an hour, whatever is done in the app afterwards. Their phones aren't rung and your phone makes no sound.",
             "Good to know" to "Texts ImSafe sends also show in your Messages app, as they do for any app that sends texts.",
         ),
         "Turn it on in Settings › Walk me home › Danger PIN. It must be different from your normal PIN.",
@@ -181,7 +181,7 @@ object HelpTopics {
         "Raise the alarm without unlocking your phone.",
         Icons.Rounded.Vibration,
         listOf(
-            "Choose a trigger" to "In Settings › Panic triggers, switch on either or both: shake the phone hard five times, or press the side button five times. Both are off until you choose.",
+            "Choose a trigger" to "In Settings › Panic triggers, switch on either or both: shake the phone hard five times, or press the side button five times so the screen goes on and off. Both are off until you choose. Try them in Test mode first.",
             "It buzzes twice" to "So you know it worked without looking. \"Are you OK?\" then shows for a few seconds, so a knock in a bag can be cancelled with your PIN.",
             "Then your contacts are alerted" to "Exactly like a missed walk: a text with your location, calls on speaker, and updates until you cancel.",
         ),
@@ -216,7 +216,7 @@ object HelpTopics {
             "Start a shift" to "Tap Lone working on Home and choose how often ImSafe should check on you, from every 15 minutes to every 2 hours.",
             "Check in" to "When it's time, \"Are you OK?\" shows with an alarm. Enter your PIN and the next check is set. You can check in early from the notification or the shift screen.",
             "If you don't answer" to "Your contacts are alerted with your location, the same as a missed walk.",
-            "Fall detection" to "If you switch it on, a fall followed by lying still starts the check straight away.",
+            "Fall detection" to "If you switch it on, a fall followed by lying still starts the check straight away. The shift screen shows whether it's working on your phone.",
         ),
         "Switch it on in Settings › Advanced › Lone working. End the shift with your PIN when you finish.",
     )
@@ -227,7 +227,8 @@ object HelpTopics {
         listOf(
             "Turn it on" to "Settings › Test mode. It lasts an hour, and Home shows a banner while it's on.",
             "Try everything" to "Walks, checks, alerts, panic triggers and photos all run as normal, and show exactly what would be sent.",
-            "Nothing goes" to "No texts are sent and nobody is rung. History marks each one \"Test - not sent\".",
+            "Nothing goes" to "No alerts, photos or links are sent and nobody is rung. History marks each one \"Test - not sent\". The one exception is an invite to a new contact, which is always real.",
+            "When it ends" to "Any practice walk or alert ends too, and your phone tells you, so a practice never turns into a real alert.",
         ),
     )
     val widgets = HelpTopic(

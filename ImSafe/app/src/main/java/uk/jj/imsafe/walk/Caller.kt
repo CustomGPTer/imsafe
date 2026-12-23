@@ -15,6 +15,7 @@ import android.telephony.PhoneStateListener
 import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -61,7 +62,8 @@ object Caller {
                 cleanup = { tm.unregisterTelephonyCallback(cb) }
             } else {
                 @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
-                val l = object : PhoneStateListener() {
+                // Not the empty constructor: it needs a thread with a message queue, and this isn't one.
+                val l = object : PhoneStateListener(executor) {
                     override fun onCallStateChanged(s: Int, phoneNumber: String?) { state.value = s }
                 }
                 @Suppress("DEPRECATION")
@@ -73,10 +75,16 @@ object Caller {
             val started = withTimeoutOrNull(20_000) { state.first { it == TelephonyManager.CALL_STATE_OFFHOOK } }
             if (started == null) return
             withTimeoutOrNull(5 * 60_000L) { state.first { it == TelephonyManager.CALL_STATE_IDLE } }
-        } catch (_: SecurityException) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Can't watch the line on this phone, so allow a fixed time instead.
             delay(75_000)
         } finally {
-            cleanup?.invoke()
+            try {
+                cleanup?.invoke()
+            } catch (_: Exception) {
+            }
         }
     }
 }

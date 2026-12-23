@@ -28,26 +28,18 @@ class SmsStatusReceiver : BroadcastReceiver() {
         val msg = outbox.get(id) ?: return
         // Ignore late reports from an earlier attempt.
         if (attempt != msg.attempts) return
-        val now = System.currentTimeMillis()
-        when (intent.action) {
-            SmsSender.ACTION_SENT -> {
-                if (resultCode == Activity.RESULT_OK) {
-                    outbox.edit(id) {
-                        val done = (it.partsSent + 1).coerceAtMost(it.parts)
-                        val state = if (it.state == SmsState.DELIVERED) SmsState.DELIVERED
-                        else if (done >= it.parts) SmsState.SENT else SmsState.SENDING
-                        it.copy(partsSent = done, state = state, updatedAt = now)
-                    }
-                } else if (msg.state != SmsState.FAILED) {
-                    SmsSender.markFailed(context, id, reason(resultCode))
-                }
-            }
-            SmsSender.ACTION_DELIVERED -> {
-                if (resultCode == Activity.RESULT_OK) {
-                    outbox.edit(id) { it.copy(state = SmsState.DELIVERED, updatedAt = now) }
-                }
-            }
+        if (msg.state == SmsState.CANCELLED || msg.state == SmsState.TEST) return
+        val part = intent.getIntExtra(SmsSender.EXTRA_PART, 0)
+        val delivered = when (intent.action) {
+            SmsSender.ACTION_SENT -> false
+            SmsSender.ACTION_DELIVERED -> true
+            else -> return
         }
+        val ok = resultCode == Activity.RESULT_OK
+        // A failed delivery report isn't proof of anything: many networks never send good ones.
+        if (delivered && !ok) return
+        val after = outbox.edit(id) { SmsSender.withReport(it, part, delivered, ok, if (ok) null else reason(resultCode), System.currentTimeMillis()) }
+        if (after?.state == SmsState.FAILED) SmsSender.scheduleRetry(context, 30, java.util.concurrent.TimeUnit.SECONDS)
     }
 
     private fun reason(code: Int): String = when (code) {
@@ -88,20 +80,28 @@ class IncomingSmsReceiver : BroadcastReceiver() {
                 if (from.isBlank()) return@forEach
                 val body = pieces.joinToString("") { it.displayMessageBody ?: it.messageBody ?: "" }
                 val contact = contacts.byNumber(from, region) ?: return@forEach
-                val waiting = contact.status == ContactStatus.WAITING || contact.status == ContactStatus.DECLINED
-                if (!waiting) return@forEach
+                // Only an invite that's still waiting can be answered. After a no, it takes a new invite.
+                if (contact.status != ContactStatus.WAITING) return@forEach
                 val now = System.currentTimeMillis()
+                val fresh = now - (contact.invitedAt ?: 0L) < INVITE_LASTS_MS
                 when (Replies.meaning(body)) {
-                    ReplyMeaning.YES -> {
+                    ReplyMeaning.YES -> if (fresh) {
                         contacts.markAccepted(contact.id, AcceptedBy.REPLY, now)
                         Notify.contactAnswered(context, contact.id, contact.firstName, true)
-                    }
-                    ReplyMeaning.NO -> if (contact.status == ContactStatus.WAITING) {
+                    } else Notify.contactUnclear(context, contact.id, contact.firstName)
+                    ReplyMeaning.NO -> {
                         contacts.markDeclined(contact.id, now)
                         Notify.contactAnswered(context, contact.id, contact.firstName, false)
                     }
+                    // Could be about anything, so nothing changes; the user is asked to look.
+                    ReplyMeaning.UNCLEAR -> if (fresh) Notify.contactUnclear(context, contact.id, contact.firstName)
                     ReplyMeaning.OTHER -> Unit
                 }
             }
+    }
+
+    private companion object {
+        /** A YES this long after the invite is more likely to be about something else. */
+        const val INVITE_LASTS_MS = 14L * 24 * 60 * 60 * 1000
     }
 }

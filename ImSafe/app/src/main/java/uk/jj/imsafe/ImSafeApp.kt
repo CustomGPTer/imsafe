@@ -40,6 +40,7 @@ class ImSafeApp : Application(), Configuration.Provider {
         setUpMaps()
         keepWidgetsFresh()
         uk.jj.imsafe.system.PanicService.sync(this)
+        appScope.launch(Dispatchers.IO) { graph.shares.recoverOrphans(graph.photosDir) }
     }
 
     /** Widgets and the tile follow the app: any change to settings, contacts or the walk redraws them. */

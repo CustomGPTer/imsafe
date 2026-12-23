@@ -56,6 +56,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import uk.jj.imsafe.ImSafeApp
 import uk.jj.imsafe.data.Reason
 import uk.jj.imsafe.data.ThemeChoice
@@ -230,6 +231,16 @@ class SirenActivity : FragmentActivity() {
     }
 }
 
+/** What has really happened to the alert so far. */
+@Composable
+private fun alertWords(): String {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val journeys by ImSafeApp.graph.journeys.flow.collectAsStateWithLifecycle()
+    val outbox by ImSafeApp.graph.outbox.flow.collectAsStateWithLifecycle()
+    val j = journeys.current?.takeIf { it.phase == uk.jj.imsafe.data.Phase.ALERTING }
+    return remember(j, outbox) { if (j == null) "Alert cancelled" else uk.jj.imsafe.walk.AlertStatus.now(context, j).headline }
+}
+
 @Composable
 fun SirenScreen(flash: Boolean, onStop: () -> Unit, onAlert: () -> Unit) {
     var bright by remember { mutableStateOf(false) }
@@ -265,7 +276,7 @@ fun SirenScreen(flash: Boolean, onStop: () -> Unit, onAlert: () -> Unit) {
             }
             Spacer(Modifier.height(28.dp))
             Text(
-                if (alerted) "Your contacts are being alerted" else "Alert my contacts too",
+                if (alerted) alertWords() else "Alert my contacts too",
                 style = MaterialTheme.typography.titleSmall, color = Color.White, textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth(0.8f).clip(RoundedCornerShape(18.dp)).background(Color(0xFF14171A))
                     .clickable(enabled = !alerted, role = Role.Button) { alerted = true; onAlert() }

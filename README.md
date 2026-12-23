@@ -51,7 +51,7 @@ ImSafe texts your chosen contacts your location in one press, and walks you home
 
 ### When it matters
 
-- **Panic triggers:** Shake the phone hard, or press the side button five times, to raise the alarm without looking. Each is off until you switch it on.
+- **Panic triggers:** Shake the phone hard, or press the side button five times so the screen goes on and off, to raise the alarm without looking. Each is off until you switch it on.
 - **Siren:** A loud alarm with a flashing torch and screen, at full volume even on silent.
 - **Fake call:** Your phone rings from “Mum”, or whoever you choose, when you need a reason to go.
 - **Battery and switch-off:** If the battery gets low or the phone is turned off during a walk, your contacts get your last location.

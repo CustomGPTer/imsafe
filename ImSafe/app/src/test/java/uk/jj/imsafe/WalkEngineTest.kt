@@ -22,6 +22,7 @@ import uk.jj.imsafe.data.Place
 import uk.jj.imsafe.data.Reason
 import uk.jj.imsafe.data.Settings
 import uk.jj.imsafe.data.SmsKind
+import uk.jj.imsafe.data.SmsState
 import uk.jj.imsafe.data.Templates
 import uk.jj.imsafe.location.Fix
 import uk.jj.imsafe.location.Geo
@@ -43,6 +44,7 @@ class WalkEngineTest {
         g.contacts.add("Sam Smith", "+447911123456")
         g.contacts.add("Mum", "+447911123457")
         g.journeys.current?.let { g.journeys.finish(it.id, EndReason.ENDED_BY_USER, t0) }
+        g.journeys.hidden?.let { g.journeys.finishHidden(it.id, t0) }
     }
 
     private fun texts(kind: SmsKind) = g.outbox.all.filter { it.kind == kind && it.shareId == "walk-" + WalkEngine.current()?.id }
@@ -93,6 +95,8 @@ class WalkEngineTest {
         assertEquals(2, cur.alertRound)
         assertEquals(1, WalkEngine.claimCallRound())
 
+        // Both contacts got the alert, so both hear that it's off.
+        textsFor(j.id, SmsKind.ALERT).forEach { m -> g.outbox.edit(m.id) { it.copy(state = SmsState.SENT, everSent = true) } }
         WalkEngine.cancelAlert(app, due + 7 * 60_000L)
         assertNull(WalkEngine.current())
         assertEquals(2, textsFor(j.id, SmsKind.ALL_CLEAR).size)
@@ -107,7 +111,7 @@ class WalkEngineTest {
         val alerts = textsFor(j.id, SmsKind.ALERT)
         assertEquals(2, alerts.size)
         assertTrue(alerts[0].body.contains("pressed their alert button"))
-        assertTrue(alerts[0].body.contains("Location not found yet"))
+        assertTrue(alerts[0].body.contains("Location not found yet. If it's found"))
     }
 
     @Test fun alertWithNoWalkRunning() {
@@ -120,6 +124,10 @@ class WalkEngineTest {
         val j = WalkEngine.start(app, home, 15, false, startFix, now = t0)
         WalkEngine.tick(app, j.dueAt)
         assertEquals(Phase.CHECKING, WalkEngine.current()!!.phase)
+        // Adding time is not an answer to the check; only the PIN is.
+        WalkEngine.extend(app, 10, now = j.dueAt + 5_000)
+        assertEquals(Phase.CHECKING, WalkEngine.current()!!.phase)
+        WalkEngine.passCheck(app, j.dueAt + 5_000)
         WalkEngine.extend(app, 10, now = j.dueAt + 5_000)
         val cur = WalkEngine.current()!!
         assertEquals(Phase.WALKING, cur.phase)
@@ -131,23 +139,27 @@ class WalkEngineTest {
         val j = WalkEngine.start(app, home, 15, false, startFix, now = t0)
         WalkEngine.tick(app, j.dueAt)
         WalkEngine.duress(app, now = j.dueAt + 10_000)
-        assertEquals(Phase.DURESS, WalkEngine.current()!!.phase)
-        val d = textsFor(j.id, SmsKind.DURESS)
+        val h = WalkEngine.hidden()!!
+        assertEquals(Phase.DURESS, h.phase)
+        val d = textsFor(h.id, SmsKind.DURESS)
         assertEquals(2, d.size)
         assertTrue(d[0].body.contains("HIDDEN ALERT"))
         // Location updates keep going quietly.
         WalkEngine.tick(app, j.dueAt + 10_000 + 5 * 60_000L)
-        assertEquals(2, textsFor(j.id, SmsKind.UPDATE).size)
+        assertEquals(2, textsFor(h.id, SmsKind.UPDATE).size)
         // No calls in a hidden alert.
         assertNull(WalkEngine.claimCallRound())
+        WalkEngine.endSafely(app, EndReason.ENDED_BY_USER, j.dueAt + 6 * 60_000L)
         WalkEngine.tick(app, j.dueAt + 10_000 + WalkEngine.DURESS_MINUTES * 60_000L)
-        assertNull(WalkEngine.current())
+        assertNull(WalkEngine.hidden())
         assertEquals(EndReason.DURESS, g.journeys.flow.value.history.last().endReason)
     }
 
     @Test fun arrivingEndsTheWalk() {
         val j = WalkEngine.start(app, home, 20, true, startFix, now = t0)
         WalkEngine.onFix(app, Fix(53.4809, -2.2427, 12f, t0 + 600_000), 70, now = t0 + 600_000)
+        assertNotNull(WalkEngine.current())
+        WalkEngine.onFix(app, Fix(53.4809, -2.2427, 12f, t0 + 610_000), 70, now = t0 + 610_000)
         assertNull(WalkEngine.current())
         assertEquals(EndReason.ARRIVED, g.journeys.flow.value.history.last().endReason)
         assertEquals(2, textsFor(j.id, SmsKind.HOME_SAFE).size)
@@ -156,6 +168,8 @@ class WalkEngineTest {
     @Test fun arrivingWithoutTellingSendsNothing() {
         val j = WalkEngine.start(app, home, 20, false, startFix, now = t0)
         WalkEngine.onFix(app, Fix(53.4809, -2.2427, 12f, t0 + 600_000), 70, now = t0 + 600_000)
+        assertNotNull(WalkEngine.current())
+        WalkEngine.onFix(app, Fix(53.4809, -2.2427, 12f, t0 + 610_000), 70, now = t0 + 610_000)
         assertNull(WalkEngine.current())
         assertEquals(0, g.outbox.all.count { it.shareId == "walk-" + j.id })
     }
